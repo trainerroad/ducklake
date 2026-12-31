@@ -28,7 +28,7 @@ static DuckLakeFunctionInfo &BindChangesScan(ClientContext &context, TableFuncti
 	    DuckLakeBaseMetadataFunction::GetTableEntry(context, catalog, input.inputs[1].GetValue<string>(), lookup,
 	                                                "Data change feed functions only support tables.");
 
-	input.table_function = BoundTableFunction(table.GetScanFunction(context, bind_data, lookup));
+	input.table_function = BoundTableFunction(table.GetScanFunctionById(context, bind_data, lookup, false));
 
 	auto &function_info = input.table_function.function_info->Cast<DuckLakeFunctionInfo>();
 	// a column of the table named like the snapshot id or row id of the changes would hide them

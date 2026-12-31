@@ -341,12 +341,14 @@ TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique
 }
 
 TableFunction DuckLakeTableEntry::GetScanFunctionById(ClientContext &context, unique_ptr<FunctionData> &bind_data,
-                                                      const EntryLookupInfo &lookup_info) {
+                                                      const EntryLookupInfo &lookup_info, bool verify_expiry) {
 	auto function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db);
 	auto &transaction = DuckLakeTransaction::Get(context, ParentCatalog());
 	DuckLakeFunctions::RestrictLateMaterialization(function, transaction);
 	auto snapshot = transaction.GetSnapshot(lookup_info.GetAtClause(), SnapshotBound::TIME_TRAVEL, context);
-	transaction.VerifyTableSnapshotNotExpired(*this, snapshot, lookup_info.GetAtClause() != nullptr);
+	if (verify_expiry) {
+		transaction.VerifyTableSnapshotNotExpired(*this, snapshot, lookup_info.GetAtClause() != nullptr);
+	}
 	auto function_info = DuckLakeFunctionInfo::Create(*this, transaction, snapshot);
 	function_info->include_local_changes = !lookup_info.GetAtClause();
 	function.function_info = std::move(function_info);

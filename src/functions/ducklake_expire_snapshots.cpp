@@ -2,9 +2,11 @@
 #include "common/ducklake_version.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "functions/ducklake_table_functions.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_schema_entry.hpp"
@@ -108,7 +110,12 @@ static void ResolveScopedTargetTables(ClientContext &context, DuckLakeCatalog &c
                                       bool has_table, const string &table_name,
                                       vector<pair<TableIndex, SchemaIndex>> &targets) {
 	auto &metadata_manager = transaction.GetMetadataManager();
-	auto effective_schema = has_schema ? schema_name : transaction.GetDefaultSchemaName().GetIdentifierName();
+	string effective_schema = schema_name;
+	if (!has_schema) {
+		auto default_schema = ClientData::Get(context).catalog_search_path->GetDefaultSchema(catalog.GetName());
+		effective_schema =
+		    default_schema.GetIdentifierName().empty() ? string(DEFAULT_SCHEMA) : default_schema.GetIdentifierName();
+	}
 	auto target_schema_keys = SchemaPathKeysFromInput(effective_schema);
 
 	auto schema_keys = metadata_manager.LoadSchemaKeysForExpiry();

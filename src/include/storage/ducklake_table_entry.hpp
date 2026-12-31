@@ -162,7 +162,7 @@ public:
 	                              const EntryLookupInfo &lookup_info) override;
 	//! The scan of an entry looked up by id, which this transaction may have renamed since
 	TableFunction GetScanFunctionById(ClientContext &context, unique_ptr<FunctionData> &bind_data,
-	                                  const EntryLookupInfo &lookup_info);
+	                                  const EntryLookupInfo &lookup_info, bool verify_expiry = true);
 
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
