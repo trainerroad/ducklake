@@ -56,11 +56,11 @@ SELECT table_id, count(*) FROM meta.ducklake_data_file GROUP BY table_id ORDER B
 1	2
 2	2
 
-# Dry run on table fast shows snapshots 0..9 will be expired for fast (latest snapshot 10 kept)
+# Dry run on table fast shows snapshots 1..9 will be expired for fast (snapshot 0 pre-dates fast; latest 10 kept)
 query I
 SELECT list(snapshot_id ORDER BY snapshot_id) FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => now(), dry_run => true)
 ----
-[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+[1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 # Dry run leaves ducklake_table_expiry empty
 query I
@@ -75,7 +75,7 @@ BEGIN
 query I
 SELECT count(*) FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => now())
 ----
-10
+9
 
 # Inside the transaction, slow stays readable while historical read on fast is already blocked
 query I
@@ -115,7 +115,7 @@ query I
 SELECT list(snapshot_id ORDER BY snapshot_id)
 FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => getvariable('snap8_ts'))
 ----
-[0, 1, 2, 3, 4, 5, 6, 7]
+[1, 2, 3, 4, 5, 6, 7]
 
 # Calling again with the same timestamp is a no-op and commits no new snapshot
 query I
@@ -259,8 +259,30 @@ SELECT * FROM dl_old.fast
 ----
 snapshots of this table before snapshot 8 have been expired
 
+statement error
+SELECT * FROM ducklake_table_info('dl_old')
+----
+one or more tables have expired snapshots before snapshot 8
+
 statement ok
 DETACH dl_old
+
+# Creating a brand-new table and expiring before its creation snapshot is a no-op (writes no watermark)
+statement ok
+CREATE TABLE dl.brand_new(i INTEGER)
+
+query I
+SELECT count(*) FROM ducklake_expire_snapshots('dl', table_name => 'brand_new', older_than => getvariable('snap8_ts'))
+----
+0
+
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry WHERE table_id = (SELECT table_id FROM meta.ducklake_table WHERE table_name = 'brand_new')
+----
+0
+
+statement ok
+DROP TABLE dl.brand_new
 
 # Global expiry past min_snapshot prunes redundant ducklake_table_expiry rows
 statement ok

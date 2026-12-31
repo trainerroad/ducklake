@@ -381,6 +381,11 @@ public:
 	void VerifyTableChangeRangeNotExpired(const DuckLakeTableEntry &table, const DuckLakeSnapshot &start_snapshot,
 	                                      const DuckLakeSnapshot &end_snapshot,
 	                                      optional_ptr<const DuckLakeBranchChain> chain = nullptr);
+	//! Throws if any table in table_ids has expired history covering [start_snapshot_id, end_snapshot_id] on chain
+	void VerifyTablesChangeRangeNotExpired(const set<TableIndex> &table_ids, const DuckLakeBranchChain &chain,
+	                                       idx_t start_snapshot_id, idx_t end_snapshot_id);
+	//! Fails when any table visible at snapshot_id on chain already has expired history past snapshot_id
+	void CheckNoTableExpiredPastSnapshot(const DuckLakeBranchChain &chain, idx_t snapshot_id, const char *action);
 	//! Whether the commit writes a snapshot for the expiry of the transaction
 	bool ExpiresSnapshotsOnCommit() const;
 	void RemoveFilesScheduledForCleanup(const vector<DuckLakeFileForCleanup> &files);
@@ -626,8 +631,6 @@ private:
 	void ForgetSnapshotName(const string &name);
 	//! Fails when the expiry of this transaction removes the snapshot, the action names what was to be done with it
 	void CheckNotExpiredInTransaction(idx_t snapshot_id, const char *action);
-	//! Fails when any table visible at snapshot_id on chain already has expired history past snapshot_id
-	void CheckNoTableExpiredPastSnapshot(const DuckLakeBranchChain &chain, idx_t snapshot_id, const char *action);
 	//! Queues a branch that continues from the snapshot of its parent and notes whether that parent holds a name
 	void QueueNewBranch(const string &name, idx_t parent_id, idx_t parent_branch_snapshot,
 	                    const vector<DuckLakeBranchInfo> &branches);
@@ -780,6 +783,8 @@ private:
 	mutex maintenance_lock;
 	//! Whether the metadata transaction expired snapshots
 	bool expired_in_metadata_transaction = false;
+	//! Whether per-table expiries were queued to be written and cleaned up at commit time
+	bool has_deferred_table_expiry = false;
 	//! The files the metadata transaction removed from the deletion schedule
 	vector<DuckLakeFileForCleanup> cleaned_up_files;
 	Value initial_default;

@@ -372,7 +372,9 @@ public:
 	//! Checks the branch changes again by the branch rows as they stand now, for a refusal that rests on later reads
 	void RecheckBranchConflicts(const DuckLakeCommitContext &context) const;
 	//! Fails when a new branch continues from a snapshot that was expired, or dropped with its branch, meanwhile
-	void CheckBranchForksExist(const DuckLakeCommitContext &context) const;
+	void CheckBranchForksExist(const DuckLakeCommitContext &context, const vector<DuckLakeBranchInfo> &branches,
+	                           const map<idx_t, unique_ptr<DuckLakeSnapshot>> &parent_heads,
+	                           const DuckLakeSnapshot &latest_snapshot) const;
 	//! The newest snapshot row of each parent other than main that can take a snapshot for a new branch
 	map<idx_t, unique_ptr<DuckLakeSnapshot>> ParentHeads(const DuckLakeCommitContext &context) const;
 	//! The next snapshot of each such parent that holds a name, with the counters of its newest snapshot row

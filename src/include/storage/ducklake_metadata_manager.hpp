@@ -1049,13 +1049,30 @@ public:
 	virtual void ApplyTableExpiries(const map<TableIndex, idx_t> &table_expiries, bool keep_inlined_rows = false);
 	//! Returns committed table expiry watermarks (table_id -> min_snapshot) on the given branch
 	map<TableIndex, idx_t> GetTableExpiries(idx_t branch_id);
+	//! Predicate for branch segments in chain overlapping [first_snapshot, last_snapshot] with min_snapshot > start
+	static string TableExpiryRangePredicate(const DuckLakeBranchChain &chain, idx_t first_snapshot, idx_t last_snapshot,
+	                                        const string &alias = string());
+	//! SQL checking whether any table visible at snapshot_id on chain has been expired past snapshot_id
+	static string BlockingExpiredTableSql(const DuckLakeBranchChain &chain, idx_t snapshot_id);
+	//! SQL checking whether any table in table_ids is expired across [start_snapshot_id, end_snapshot_id] on chain
+	static string TablesBlockingMinSnapshotInRangeSql(const set<TableIndex> &table_ids,
+	                                                  const DuckLakeBranchChain &chain, idx_t start_snapshot_id,
+	                                                  idx_t end_snapshot_id);
 	//! Returns the blocking min_snapshot if table_id has expired history covering snapshot_id on chain
 	optional_idx GetTableBlockingMinSnapshot(TableIndex table_id, const DuckLakeBranchChain &chain, idx_t snapshot_id);
-	//! Returns the earliest min_snapshot > snapshot_id among tables visible at snapshot_id on chain
+	//! Returns the blocking min_snapshot if table_id is expired in [start_snapshot_id, end_snapshot_id] on chain
+	optional_idx GetTableBlockingMinSnapshotInRange(TableIndex table_id, const DuckLakeBranchChain &chain,
+	                                                idx_t start_snapshot_id, idx_t end_snapshot_id);
+	//! Returns the blocking min_snapshot if any table in table_ids has expired history in range on chain
+	optional_idx GetTablesBlockingMinSnapshotInRange(const set<TableIndex> &table_ids, const DuckLakeBranchChain &chain,
+	                                                 idx_t start_snapshot_id, idx_t end_snapshot_id);
+	//! Returns the latest blocking min_snapshot > snapshot_id among tables visible at snapshot_id on chain
 	optional_idx GetBlockingExpiredTableMinSnapshot(const DuckLakeBranchChain &chain, idx_t snapshot_id);
 	//! Returns, for each table_id, the subset of candidate snapshots at which the table existed on the attached chain
 	map<TableIndex, set<idx_t>> GetTablesVisibleAtSnapshots(const set<TableIndex> &table_ids,
 	                                                        const set<idx_t> &snapshots);
+	//! Returns the earliest begin_snapshot in the attached chain for each table in table_ids
+	map<TableIndex, idx_t> GetTableFirstSnapshots(const set<TableIndex> &table_ids);
 	struct ExpiryTableRecord {
 		TableIndex table_id;
 		SchemaIndex schema_id;
@@ -1064,8 +1081,10 @@ public:
 	};
 	//! Loads the latest version record of every table (live and dropped) in the attached branch lineage
 	vector<ExpiryTableRecord> LoadTablesForExpiry();
-	//! Distinct schema_versions of snapshots strictly below max_snapshot_id on branch_id
-	vector<idx_t> GetSchemaVersionsBefore(idx_t branch_id, idx_t max_snapshot_id);
+	//! Loads schema keys visible in the attached branch lineage (live and dropped)
+	map<SchemaIndex, string> LoadSchemaKeysForExpiry();
+	//! Distinct schema_versions of snapshots strictly below max_snapshot_id in the attached lineage
+	vector<idx_t> GetSchemaVersionsBefore(idx_t max_snapshot_id);
 	//! Deletes the metadata that only the deleted snapshots referenced, once the caller checked the catalog version
 	virtual void CleanupExpiredSnapshots(const vector<DuckLakeSnapshotInfo> &snapshots, bool keep_inlined_rows = false);
 	//! Deletes the versions of inlined rows that no snapshot reads any more, and their ends

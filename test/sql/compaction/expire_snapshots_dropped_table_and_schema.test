@@ -44,9 +44,12 @@ INSERT INTO dl.old_staging VALUES (999)
 statement ok
 CALL dl.set_option('parquet_compression', 'zstd', table_name => 'old_staging')
 
-# Warm the schema cache at snapshot 9 for old_staging before dropping it
+statement ok
+COMMENT ON TABLE dl.old_staging IS 'drop me cleanly'
+
+# Warm the schema cache at snapshot 10 for old_staging before dropping it
 query I
-SELECT i FROM dl.old_staging AT (VERSION => 9)
+SELECT i FROM dl.old_staging AT (VERSION => 10)
 ----
 999
 
@@ -80,20 +83,22 @@ DROP SCHEMA dl.gold_shadow CASCADE
 statement ok
 CALL ducklake_expire_snapshots('dl', table_name => 'old_staging', older_than => now())
 
-# old_staging is completely purged from metadata and its table option is removed
-query II
+# old_staging is completely purged from metadata, its table option, its comment tag, and its expiry watermark are gone
+query IIII
 SELECT (SELECT count(*) FROM meta.ducklake_table WHERE table_name = 'old_staging'),
-       (SELECT count(*) FROM dl.options() WHERE option_name = 'parquet_compression')
+       (SELECT count(*) FROM dl.options() WHERE option_name = 'parquet_compression'),
+       (SELECT count(*) FROM meta.ducklake_tag WHERE value = 'drop me cleanly'),
+       (SELECT count(*) FROM meta.ducklake_table_expiry)
 ----
-0	0
+0	0	0	0
 
-# Cached historical schema version 9 was invalidated, so old_staging at version 9 is now gone
+# Cached historical schema version 10 was invalidated, so old_staging at version 10 is now gone
 statement error
-SELECT * FROM dl.old_staging AT (VERSION => 9)
+SELECT * FROM dl.old_staging AT (VERSION => 10)
 ----
 does not exist
 
-# Expire dropped t1: purges dropped t1 without touching renamed live table t2
+# Expire dropped t1: purges dropped t1 without touching renamed live table t2 or leaving expiry rows
 statement ok
 CALL ducklake_expire_snapshots('dl', table_name => 't1', older_than => now())
 
@@ -103,12 +108,12 @@ SELECT i FROM dl.t2
 42
 
 query I
-SELECT i FROM dl.t1 AT (VERSION => 11)
+SELECT i FROM dl.t1 AT (VERSION => 12)
 ----
 42
 
 query I
-SELECT i FROM dl.t2 AT (VERSION => 12)
+SELECT i FROM dl.t2 AT (VERSION => 13)
 ----
 42
 
@@ -116,11 +121,12 @@ SELECT i FROM dl.t2 AT (VERSION => 12)
 statement ok
 CALL ducklake_expire_snapshots('dl', schema => 'gold_shadow', older_than => now())
 
-# All tables of gold_shadow are purged from ducklake_table and ducklake_data_file
-query I
-SELECT count(*) FROM meta.ducklake_table WHERE table_name IN ('a', 'b')
+# All tables of gold_shadow and their expiry rows are purged cleanly
+query II
+SELECT (SELECT count(*) FROM meta.ducklake_table WHERE table_name IN ('a', 'b')),
+       (SELECT count(*) FROM meta.ducklake_table_expiry)
 ----
-0
+0	0
 
 # Clean up physical files: gold_shadow and old_staging files are deleted while kept and t2 remain
 statement ok

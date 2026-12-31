@@ -1899,7 +1899,8 @@ void DuckLakeTransaction::RunCommitLoop(ClientContext &client_context, DuckLakeS
 	bool snapshots_locked = false;
 	if (ExpiresSnapshotsOnCommit()) {
 		context.get_expired_snapshots = [&](idx_t attempt, idx_t latest_snapshot_id) {
-			expired_by_statements = attempt == 0 && !metadata_manager->CommitsEachStatement();
+			expired_by_statements =
+			    attempt == 0 && !metadata_manager->CommitsEachStatement() && ExpiredSnapshotsInMetadataTransaction();
 			return ExpiredSnapshotsForCommit(attempt, latest_snapshot_id);
 		};
 		context.lock_snapshots = [&]() {
@@ -1914,7 +1915,7 @@ void DuckLakeTransaction::RunCommitLoop(ClientContext &client_context, DuckLakeS
 			return true;
 		};
 		context.cleanup_expired_snapshots = [&](const DuckLakeExpiry &expiry) {
-			if (expired_by_statements) {
+			if (expired_by_statements && expiry.table_expiries.empty()) {
 				metadata_manager->DeleteUnreachableInlinedRows();
 				metadata_manager->DeleteExpiredFileDeletions();
 				return;
@@ -2288,6 +2289,7 @@ void DuckLakeTransaction::ResetConfigOption(const DuckLakeConfigOption &option) 
 void DuckLakeTransaction::ClearMaintenanceChanges() {
 	lock_guard<mutex> guard(maintenance_lock);
 	expired_in_metadata_transaction = false;
+	has_deferred_table_expiry = false;
 	cleaned_up_files.clear();
 }
 
@@ -2559,7 +2561,8 @@ void DuckLakeTransaction::CheckNoTableExpiredPastSnapshot(const DuckLakeBranchCh
 		    "Cannot %s snapshot %llu: one or more tables have expired snapshots before snapshot %llu", action,
 		    snapshot_id, blocking.GetIndex());
 	}
-	if (chain.BranchId() == ducklake_catalog.AttachedBranchId() && !expired_table_expiries_in_transaction.empty()) {
+	if (chain.OwnerOf(snapshot_id) == ducklake_catalog.AttachedBranchId() &&
+	    !expired_table_expiries_in_transaction.empty()) {
 		set<TableIndex> expired_tables;
 		for (auto &entry : expired_table_expiries_in_transaction) {
 			if (entry.second > snapshot_id) {
@@ -3260,16 +3263,51 @@ vector<DuckLakeSnapshotTagInfo> DuckLakeTransaction::GetSnapshotTagsInternal(boo
 	return result;
 }
 
+static vector<DuckLakeSnapshotInfo> MergeExpiredSnapshots(vector<DuckLakeSnapshotInfo> global_expired,
+                                                          vector<DuckLakeSnapshotInfo> table_expired) {
+	if (table_expired.empty()) {
+		return global_expired;
+	}
+	if (global_expired.empty()) {
+		return table_expired;
+	}
+	map<idx_t, DuckLakeSnapshotInfo> merged;
+	for (auto &snap : global_expired) {
+		merged.emplace(snap.id, std::move(snap));
+	}
+	for (auto &snap : table_expired) {
+		merged.emplace(snap.id, std::move(snap));
+	}
+	vector<DuckLakeSnapshotInfo> result;
+	result.reserve(merged.size());
+	for (auto &entry : merged) {
+		result.push_back(std::move(entry.second));
+	}
+	return result;
+}
+
+static optional_idx OldestRemainingAfterGlobal(DuckLakeMetadataManager &metadata_manager, idx_t branch_id,
+                                               const set<idx_t> &expired_ids);
+
 vector<DuckLakeSnapshotInfo> DuckLakeTransaction::ExpirableSnapshots(const DuckLakeSnapshotFilter &filter) {
 	lock_guard<mutex> guard(snapshot_tag_lock);
 	vector<DuckLakeSnapshotInfo> selected;
-	if (filter.scoped_to_tables) {
-		auto protected_snapshots = ProtectedSnapshotsForExpiryInternal();
-		map<TableIndex, idx_t> dummy_expiries;
-		ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, optional_idx(), dummy_expiries,
-		                             &selected);
-	} else {
+	if (!filter.scoped_to_tables) {
 		selected = ExpirableSnapshotsInternal(filter);
+	}
+	if (!filter.table_targets.empty()) {
+		auto protected_snapshots = ProtectedSnapshotsForExpiryInternal();
+		set<idx_t> expired_ids;
+		for (auto &snap : selected) {
+			expired_ids.insert(snap.id);
+		}
+		auto oldest_remaining =
+		    OldestRemainingAfterGlobal(GetMetadataManager(), ducklake_catalog.AttachedBranchId(), expired_ids);
+		map<TableIndex, idx_t> dummy_expiries;
+		vector<DuckLakeSnapshotInfo> table_selected;
+		ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, oldest_remaining, dummy_expiries,
+		                             &table_selected);
+		selected = MergeExpiredSnapshots(std::move(selected), std::move(table_selected));
 	}
 	VerifyAttachedBranchRow(true);
 	return selected;
@@ -3357,6 +3395,7 @@ void DuckLakeTransaction::ComputeTableExpiriesInternal(const vector<DuckLakeTabl
 		}
 	}
 	auto visible_at_protected = metadata_manager.GetTablesVisibleAtSnapshots(target_table_ids, check_protected);
+	auto first_snapshots = metadata_manager.GetTableFirstSnapshots(target_table_ids);
 	map<TableIndex, idx_t> old_mins;
 	map<TableIndex, idx_t> newly_advanced;
 	for (auto &entry : merged_targets) {
@@ -3365,6 +3404,10 @@ void DuckLakeTransaction::ComputeTableExpiriesInternal(const vector<DuckLakeTabl
 		auto cur_it = current_expiries.find(table_id);
 		idx_t current_min = cur_it != current_expiries.end() ? cur_it->second : 0;
 		idx_t effective_current_min = MaxValue(current_min, snapshots.front().id);
+		auto first_it = first_snapshots.find(table_id);
+		if (first_it != first_snapshots.end()) {
+			effective_current_min = MaxValue(effective_current_min, first_it->second);
+		}
 		idx_t w = latest_id;
 		for (auto &snap : snapshots) {
 			if (snap.id == latest_id || snap.time >= cutoff_ts) {
@@ -3414,8 +3457,7 @@ void DuckLakeTransaction::InvalidateSchemaCachesForTableExpiries(const map<Table
 	if (max_min == 0) {
 		return;
 	}
-	for (auto schema_version :
-	     GetMetadataManager().GetSchemaVersionsBefore(ducklake_catalog.AttachedBranchId(), max_min)) {
+	for (auto schema_version : GetMetadataManager().GetSchemaVersionsBefore(max_min)) {
 		ducklake_catalog.InvalidateSchemaCache(schema_version);
 	}
 }
@@ -3435,17 +3477,19 @@ void DuckLakeTransaction::VerifyTableSnapshotNotExpired(const DuckLakeTableEntry
 	    IsTransactionLocal(table.GetTableId().index)) {
 		return;
 	}
-	auto pending_min = PendingTableMinSnapshot(table.GetTableId());
-	if (pending_min.IsValid() && snapshot.snapshot_id < pending_min.GetIndex()) {
-		throw InvalidInputException(
-		    "Cannot read table \"%s\" at snapshot %llu: snapshots of this table before snapshot %llu have been expired",
-		    table.name.GetIdentifierName(), snapshot.snapshot_id, pending_min.GetIndex());
+	auto &chain = ducklake_catalog.AttachedChain();
+	if (chain.OwnerOf(snapshot.snapshot_id) == ducklake_catalog.AttachedBranchId()) {
+		auto pending_min = PendingTableMinSnapshot(table.GetTableId());
+		if (pending_min.IsValid() && snapshot.snapshot_id < pending_min.GetIndex()) {
+			throw InvalidInputException("Cannot read table \"%s\" at snapshot %llu: snapshots of this table before "
+			                            "snapshot %llu have been expired",
+			                            table.name.GetIdentifierName(), snapshot.snapshot_id, pending_min.GetIndex());
+		}
 	}
-	if (!is_historical && !ducklake_catalog.CatalogSnapshot()) {
+	if (!is_historical && !ducklake_catalog.CatalogSnapshot() && !metadata_manager->ShowsConcurrentCommits()) {
 		return;
 	}
-	auto blocking_min = metadata_manager->GetTableBlockingMinSnapshot(
-	    table.GetTableId(), ducklake_catalog.AttachedChain(), snapshot.snapshot_id);
+	auto blocking_min = metadata_manager->GetTableBlockingMinSnapshot(table.GetTableId(), chain, snapshot.snapshot_id);
 	if (blocking_min.IsValid()) {
 		throw InvalidInputException(
 		    "Cannot read table \"%s\" at snapshot %llu: snapshots of this table before snapshot %llu have been expired",
@@ -3463,27 +3507,36 @@ void DuckLakeTransaction::VerifyTableChangeRangeNotExpired(const DuckLakeTableEn
 	}
 	auto table_id = table.GetTableId();
 	auto &chain = read_chain ? *read_chain : ducklake_catalog.AttachedChain();
-	if (!read_chain || chain.BranchId() == ducklake_catalog.AttachedBranchId()) {
-		auto pending_min = PendingTableMinSnapshot(table_id);
-		if (pending_min.IsValid()) {
-			if (end_snapshot.snapshot_id < pending_min.GetIndex()) {
-				throw InvalidInputException("Cannot read changes of table \"%s\" up to snapshot %llu: snapshots of "
-				                            "this table before snapshot %llu have been expired",
-				                            table.name.GetIdentifierName(), end_snapshot.snapshot_id,
-				                            pending_min.GetIndex());
-			}
-			if (start_snapshot.snapshot_id <= pending_min.GetIndex()) {
+	idx_t pre_start = start_snapshot.snapshot_id > 0 ? start_snapshot.snapshot_id - 1 : 0;
+	idx_t first_snapshot = MinValue(pre_start, end_snapshot.snapshot_id);
+	auto attached_branch = ducklake_catalog.AttachedBranchId();
+	idx_t seg_start = 0;
+	for (auto &seg : chain.Segments()) {
+		bool overlaps = seg_start <= end_snapshot.snapshot_id &&
+		                (!seg.last_snapshot.IsValid() || seg.last_snapshot.GetIndex() >= first_snapshot);
+		if (overlaps && seg.branch_id == attached_branch) {
+			auto seg_first = MaxValue(first_snapshot, seg_start);
+			auto pending_min = PendingTableMinSnapshot(table_id);
+			if (pending_min.IsValid() && pending_min.GetIndex() > seg_first) {
+				if (end_snapshot.snapshot_id < pending_min.GetIndex()) {
+					throw InvalidInputException("Cannot read changes of table \"%s\" up to snapshot %llu: snapshots of "
+					                            "this table before snapshot %llu have been expired",
+					                            table.name.GetIdentifierName(), end_snapshot.snapshot_id,
+					                            pending_min.GetIndex());
+				}
 				throw InvalidInputException("Cannot read changes of table \"%s\" starting at snapshot %llu: snapshots "
 				                            "of this table before snapshot %llu have been expired",
 				                            table.name.GetIdentifierName(), start_snapshot.snapshot_id,
 				                            pending_min.GetIndex());
 			}
 		}
+		if (!seg.last_snapshot.IsValid()) {
+			break;
+		}
+		seg_start = seg.last_snapshot.GetIndex() + 1;
 	}
-	// Computing changes at start_snapshot requires the pre-start_snapshot state (start_snapshot - 1)
-	idx_t pre_start = start_snapshot.snapshot_id > 0 ? start_snapshot.snapshot_id - 1 : 0;
-	auto check_snap = MinValue(pre_start, end_snapshot.snapshot_id);
-	auto blocking_min = metadata_manager->GetTableBlockingMinSnapshot(table_id, chain, check_snap);
+	auto blocking_min = metadata_manager->GetTableBlockingMinSnapshotInRange(
+	    table_id, chain, start_snapshot.snapshot_id, end_snapshot.snapshot_id);
 	if (blocking_min.IsValid()) {
 		if (end_snapshot.snapshot_id < blocking_min.GetIndex()) {
 			throw InvalidInputException("Cannot read changes of table \"%s\" up to snapshot %llu: snapshots of this "
@@ -3491,12 +3544,49 @@ void DuckLakeTransaction::VerifyTableChangeRangeNotExpired(const DuckLakeTableEn
 			                            table.name.GetIdentifierName(), end_snapshot.snapshot_id,
 			                            blocking_min.GetIndex());
 		}
-		if (start_snapshot.snapshot_id <= blocking_min.GetIndex()) {
-			throw InvalidInputException("Cannot read changes of table \"%s\" starting at snapshot %llu: snapshots of "
-			                            "this table before snapshot %llu have been expired",
-			                            table.name.GetIdentifierName(), start_snapshot.snapshot_id,
-			                            blocking_min.GetIndex());
+		throw InvalidInputException("Cannot read changes of table \"%s\" starting at snapshot %llu: snapshots of this "
+		                            "table before snapshot %llu have been expired",
+		                            table.name.GetIdentifierName(), start_snapshot.snapshot_id,
+		                            blocking_min.GetIndex());
+	}
+}
+
+void DuckLakeTransaction::VerifyTablesChangeRangeNotExpired(const set<TableIndex> &table_ids,
+                                                            const DuckLakeBranchChain &chain, idx_t start_snapshot_id,
+                                                            idx_t end_snapshot_id) {
+	if (table_ids.empty() || !ducklake_catalog.SupportsTableExpiry() || metadata_manager->IsRemote()) {
+		return;
+	}
+	idx_t pre_start = start_snapshot_id > 0 ? start_snapshot_id - 1 : 0;
+	idx_t first_snapshot = MinValue(pre_start, end_snapshot_id);
+	auto attached_branch = ducklake_catalog.AttachedBranchId();
+	idx_t seg_start = 0;
+	for (auto &seg : chain.Segments()) {
+		bool overlaps = seg_start <= end_snapshot_id &&
+		                (!seg.last_snapshot.IsValid() || seg.last_snapshot.GetIndex() >= first_snapshot);
+		if (overlaps && seg.branch_id == attached_branch) {
+			auto seg_first = MaxValue(first_snapshot, seg_start);
+			for (auto &table_id : table_ids) {
+				auto pending_min = PendingTableMinSnapshot(table_id);
+				if (pending_min.IsValid() && pending_min.GetIndex() > seg_first) {
+					throw InvalidInputException("Cannot cherry pick snapshots %llu..%llu: snapshots of table %llu "
+					                            "before snapshot %llu have been expired",
+					                            start_snapshot_id, end_snapshot_id, table_id.index,
+					                            pending_min.GetIndex());
+				}
+			}
 		}
+		if (!seg.last_snapshot.IsValid()) {
+			break;
+		}
+		seg_start = seg.last_snapshot.GetIndex() + 1;
+	}
+	auto blocking =
+	    metadata_manager->GetTablesBlockingMinSnapshotInRange(table_ids, chain, start_snapshot_id, end_snapshot_id);
+	if (blocking.IsValid()) {
+		throw InvalidInputException("Cannot cherry pick snapshots %llu..%llu: one or more tables have expired "
+		                            "snapshots before snapshot %llu",
+		                            start_snapshot_id, end_snapshot_id, blocking.GetIndex());
 	}
 }
 
@@ -3531,31 +3621,36 @@ vector<DuckLakeSnapshotInfo> DuckLakeTransaction::ExpireSnapshots(const DuckLake
 		return vector<DuckLakeSnapshotInfo>();
 	}
 	lock_guard<mutex> guard(snapshot_tag_lock);
-	if (GetMetadataManager().CommitsEachStatement()) {
-		// expired when the transaction commits, so a rollback keeps the snapshots
+	bool defer_to_commit =
+	    GetMetadataManager().CommitsEachStatement() ||
+	    (ducklake_catalog.SupportsSnapshotTags() && (!filter.table_targets.empty() || has_deferred_table_expiry));
+	if (defer_to_commit) {
+		if (!filter.table_targets.empty()) {
+			has_deferred_table_expiry = true;
+		}
+		// expired when the transaction commits, so a rollback keeps the snapshots and retries serialize cleanly
 		expiry_filters.push_back(filter);
 		vector<DuckLakeSnapshotInfo> selected;
-		if (filter.scoped_to_tables) {
+		if (!filter.scoped_to_tables) {
+			selected = ExpirableSnapshotsInternal(filter);
+		}
+		if (!filter.table_targets.empty()) {
 			auto protected_snapshots = ProtectedSnapshotsForExpiryInternal();
+			set<idx_t> expired_ids;
+			for (auto &snap : selected) {
+				expired_ids.insert(snap.id);
+			}
+			auto oldest_remaining =
+			    OldestRemainingAfterGlobal(GetMetadataManager(), ducklake_catalog.AttachedBranchId(), expired_ids);
 			map<TableIndex, idx_t> new_table_expiries;
-			ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, optional_idx(), new_table_expiries,
-			                             &selected);
+			vector<DuckLakeSnapshotInfo> table_selected;
+			ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, oldest_remaining,
+			                             new_table_expiries, &table_selected);
 			for (auto &entry : new_table_expiries) {
 				auto &cur = expired_table_expiries_in_transaction[entry.first];
 				cur = MaxValue(cur, entry.second);
 			}
-		} else {
-			selected = ExpirableSnapshotsInternal(filter);
-			if (!filter.table_targets.empty()) {
-				auto protected_snapshots = ProtectedSnapshotsForExpiryInternal();
-				map<TableIndex, idx_t> new_table_expiries;
-				ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, optional_idx(),
-				                             new_table_expiries);
-				for (auto &entry : new_table_expiries) {
-					auto &cur = expired_table_expiries_in_transaction[entry.first];
-					cur = MaxValue(cur, entry.second);
-				}
-			}
+			selected = MergeExpiredSnapshots(std::move(selected), std::move(table_selected));
 		}
 		VerifyAttachedBranchRow(true);
 		return selected;
@@ -3585,18 +3680,26 @@ static optional_idx OldestRemainingAfterGlobal(DuckLakeMetadataManager &metadata
 DuckLakeExpiry DuckLakeTransaction::ExpiredSnapshotsForCommit(idx_t attempt, idx_t latest_snapshot_id) {
 	lock_guard<mutex> guard(snapshot_tag_lock);
 	DuckLakeExpiry result;
-	if (attempt == 0 && !GetMetadataManager().CommitsEachStatement()) {
-		// the statements expired in the metadata transaction of the first attempt
-		bool expired = !expired_in_transaction.empty() || !expired_table_expiries_in_transaction.empty() ||
-		               !state->expired_snapshot_tags.empty();
+	if (attempt == 0 && !GetMetadataManager().CommitsEachStatement() && ExpiredSnapshotsInMetadataTransaction()) {
+		// earlier global statements expired in the metadata transaction of the first attempt
+		bool expired = !expired_in_transaction.empty() || !state->expired_snapshot_tags.empty();
 		if (expired && expiry_snapshot_id.GetIndex() != latest_snapshot_id) {
 			throw TransactionException(
 			    "Transaction conflict: a concurrent commit preceded the commit of the snapshot expiry");
 		}
 		result.snapshots = expired_in_transaction;
-		result.table_expiries = expired_table_expiries_in_transaction;
 		for (auto &tag : state->expired_snapshot_tags) {
 			result.tags.push_back(tag.second);
+		}
+		if (has_deferred_table_expiry) {
+			expired_table_expiries_in_transaction.clear();
+			auto protected_snapshots = ProtectedSnapshotsForExpiryInternal();
+			for (auto &filter : expiry_filters) {
+				if (!filter.table_targets.empty()) {
+					ComputeTableExpiriesInternal(filter.table_targets, protected_snapshots, optional_idx(),
+					                             result.table_expiries);
+				}
+			}
 		}
 		return result;
 	}

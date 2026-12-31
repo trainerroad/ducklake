@@ -125,6 +125,11 @@ CALL ducklake_expire_snapshots('dl20', schema => 'no_such_schema', older_than =>
 does not exist
 
 statement error
+CALL ducklake_expire_snapshots('dl20', schema => 'a..b', older_than => now())
+----
+Schema with name a..b does not exist!
+
+statement error
 CALL ducklake_expire_snapshots('dl20', table_name => 'v', older_than => now())
 ----
 is a View, not a table

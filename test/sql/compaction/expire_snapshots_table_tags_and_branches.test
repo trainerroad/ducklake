@@ -170,13 +170,31 @@ SELECT i FROM dl.t AT (VERSION => 16)
 ----
 3
 
+# Inherited fork snapshot (owned by main) stays readable on dev, while dev's own expired snapshot (17) is blocked
+query I
+SELECT i FROM dev.t AT (VERSION => 16)
+----
+3
+
 statement error
-SELECT * FROM dev.t AT (VERSION => 16)
+SELECT * FROM dev.t AT (VERSION => 17)
+----
+snapshots of this table before snapshot
+
+# Cross-branch change feed spanning dev's expired snapshot is blocked
+statement error
+SELECT * FROM ducklake_table_changes('dev', 'main', 't', 16, 19)
 ----
 snapshots of this table before snapshot
 
 statement ok
 DETACH dev
+
+# Cherry picking dev's expired commit (17) is refused
+statement error
+CALL ducklake_cherry_pick('dl', 'dev', 17)
+----
+expired snapshots before snapshot
 
 # Merging or rebasing a branch that expired table snapshots is refused to avoid leaving gaps on main
 statement error
@@ -189,10 +207,54 @@ CALL ducklake_rebase_branch('dl', 'dev')
 ----
 it has expired table snapshots on the branch
 
-# Dropping dev releases main to advance past snapshot 8 and delete its old file
+# Fast-forward merge (snapshot_offset == 0) AND post-reset merge of a branch with table expiries are also refused
 statement ok
 CALL ducklake_drop_branch('dl', 'dev')
 
+statement ok
+CALL ducklake_create_branch('dl', 'ff_dev')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ff_dev (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    BRANCH 'ff_dev', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+INSERT INTO ff_dev.t VALUES (40)
+
+statement ok
+DELETE FROM ff_dev.t WHERE i = 40
+
+statement ok
+INSERT INTO ff_dev.t VALUES (41)
+
+statement ok
+SET VARIABLE ff_keep = (SELECT max(snapshot_id) FROM ducklake_snapshots('ff_dev'))
+
+statement ok
+CALL ducklake_expire_snapshots('ff_dev', table_name => 't', older_than => now())
+
+statement ok
+DETACH ff_dev
+
+# Fast-forward merge refused even though main made no commits after creating ff_dev
+statement error
+CALL ducklake_merge_branch('dl', 'ff_dev')
+----
+it has expired table snapshots on the branch
+
+# Resetting ff_dev back to ff_keep drops the expired_table snapshot from changes, yet retired segment expiry still blocks merge
+statement ok
+CALL ducklake_reset_branch('dl', 'ff_dev', version => getvariable('ff_keep'))
+
+statement error
+CALL ducklake_merge_branch('dl', 'ff_dev')
+----
+it has expired table snapshots on the branch
+
+statement ok
+CALL ducklake_drop_branch('dl', 'ff_dev')
+
+# Dropping dev and ff_dev releases main to advance past snapshot 16 and delete its old file
 statement ok
 CALL ducklake_expire_snapshots('dl', table_name => 't', older_than => now())
 

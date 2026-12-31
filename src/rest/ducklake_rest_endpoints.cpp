@@ -627,8 +627,11 @@ RESTSelectResponse DuckLakeRESTEndpoints::Select(DuckLakeRESTRequest &request, c
 	}
 	auto snapshot = request.GetSnapshot(parameters);
 	auto &table = GetTableEntry(request, snapshot, TableIndex(parameters.table_id));
-	if (!RESTIsNull(parameters.snapshot) || parameters.snapshot_id.IsValid()) {
-		request.transaction->VerifyTableSnapshotNotExpired(table, snapshot, true);
+	bool explicit_snapshot = !RESTIsNull(parameters.snapshot) || parameters.snapshot_id.IsValid();
+	bool skip_head_check = !request.catalog->CatalogSnapshot() && request.transaction->HasLatestSnapshot() &&
+	                       snapshot.snapshot_id >= request.transaction->GetSnapshot().snapshot_id;
+	if (!skip_head_check) {
+		request.transaction->VerifyTableSnapshotNotExpired(table, snapshot, explicit_snapshot);
 	}
 	auto &metadata_manager = request.GetMetadataManager();
 	unique_ptr<FilterPushdownInfo> filters;

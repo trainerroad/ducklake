@@ -24,7 +24,7 @@ CREATE SCHEMA dl.gold
 
 # Table created with inline WITH option
 statement ok
-CREATE TABLE dl.silver.telemetry(i INTEGER) WITH (expire_older_than = '1 millisecond')
+CREATE TABLE dl.silver.telemetry(i INTEGER) WITH (expire_older_than = '0 seconds')
 
 statement ok
 CREATE TABLE dl.silver.other(i INTEGER)
@@ -49,7 +49,7 @@ ORDER BY scope, scope_entry
 ----
 expire_older_than	30 days	SCHEMA	silver
 expire_older_than	60 days	TABLE	gold.ledger
-expire_older_than	1 millisecond	TABLE	silver.telemetry
+expire_older_than	0 seconds	TABLE	silver.telemetry
 
 # Populate and overwrite all four tables so each has an ended historical file
 statement ok
@@ -88,9 +88,17 @@ DELETE FROM dl.gold.normal
 statement ok
 INSERT INTO dl.gold.normal VALUES (2)
 
-# Case 1: Global expire_older_than is UNSET; only silver.telemetry has '1 millisecond' (overriding silver's 30 days)
-statement ok
-CALL ducklake_expire_snapshots('dl')
+# Case 1: Global expire_older_than is UNSET; only silver.telemetry has '0 seconds' (overriding silver's 30 days)
+# Dry run previews the snapshots that will be expired for silver.telemetry
+query I
+SELECT count(*) > 0 FROM ducklake_expire_snapshots('dl', dry_run => true)
+----
+true
+
+query I
+SELECT count(*) > 0 FROM ducklake_expire_snapshots('dl')
+----
+true
 
 # Global snapshots are all preserved, while silver.telemetry's old file was removed
 query I
@@ -121,10 +129,10 @@ SELECT (SELECT i FROM dl.silver.other AT (VERSION => 10)),
 ----
 1	1	1
 
-# Case 2: Global expire_older_than = '1 millisecond' while gold.ledger has LONGER retention ('60 days')
+# Case 2: Global expire_older_than = '0 seconds' while gold.ledger has LONGER retention ('60 days')
 # and silver has '30 days' -> global snapshots are retained for gold.ledger, while gold.normal expires via watermark
 statement ok
-CALL dl.set_option('expire_older_than', '1 millisecond')
+CALL dl.set_option('expire_older_than', '0 seconds')
 
 statement ok
 CALL dl.set_option('delete_older_than', '0 seconds')
@@ -162,7 +170,7 @@ SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/silver/tel
 
 # Case 3: Scoped call without older_than resolves schema/table expire_older_than
 statement ok
-CALL dl.set_option('expire_older_than', '1 millisecond', schema => 'silver')
+CALL dl.set_option('expire_older_than', '0 seconds', schema => 'silver')
 
 statement ok
 CALL ducklake_expire_snapshots('dl', schema => 'silver')

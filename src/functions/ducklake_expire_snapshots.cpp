@@ -84,14 +84,23 @@ static timestamp_tz_t ParseOlderThanInterval(timestamp_t current_time, const str
 	return timestamp_tz_t(target.value);
 }
 
-static string SchemaPathKeyFromInput(const string &schema_input) {
-	auto parts = QualifiedName::ParseComponents(schema_input);
-	vector<string> quoted;
-	quoted.reserve(parts.size());
-	for (auto &part : parts) {
-		quoted.push_back(SQLQuotedIdentifier::ToString(part));
+static vector<string> SchemaPathKeysFromInput(const string &schema_input) {
+	vector<string> keys;
+	keys.push_back(SQLQuotedIdentifier::ToString(schema_input));
+	try {
+		auto parts = QualifiedName::ParseComponents(schema_input);
+		vector<string> quoted;
+		quoted.reserve(parts.size());
+		for (auto &part : parts) {
+			quoted.push_back(SQLQuotedIdentifier::ToString(part));
+		}
+		auto parsed_key = StringUtil::Join(quoted, ".");
+		if (!StringUtil::CIEquals(parsed_key, keys[0])) {
+			keys.push_back(std::move(parsed_key));
+		}
+	} catch (ParserException &) {
 	}
-	return StringUtil::Join(quoted, ".");
+	return keys;
 }
 
 static void ResolveScopedTargetTables(ClientContext &context, DuckLakeCatalog &catalog,
@@ -100,21 +109,28 @@ static void ResolveScopedTargetTables(ClientContext &context, DuckLakeCatalog &c
                                       vector<pair<TableIndex, SchemaIndex>> &targets) {
 	auto &metadata_manager = transaction.GetMetadataManager();
 	auto effective_schema = has_schema ? schema_name : transaction.GetDefaultSchemaName().GetIdentifierName();
-	auto target_schema_key = SchemaPathKeyFromInput(effective_schema);
+	auto target_schema_keys = SchemaPathKeysFromInput(effective_schema);
 
-	auto schema_keys = metadata_manager.LoadSchemaKeys();
+	auto schema_keys = metadata_manager.LoadSchemaKeysForExpiry();
 	set<SchemaIndex> matching_schema_ids;
 	for (auto &entry : schema_keys) {
-		if (StringUtil::CIEquals(entry.second, target_schema_key)) {
-			matching_schema_ids.insert(entry.first);
+		for (auto &target_key : target_schema_keys) {
+			if (StringUtil::CIEquals(entry.second, target_key)) {
+				matching_schema_ids.insert(entry.first);
+				break;
+			}
 		}
 	}
 
 	optional_ptr<DuckLakeSchemaEntry> live_schema;
 	{
-		auto parsed = QualifiedName::Parse(effective_schema);
-		EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, parsed);
-		auto entry = catalog.GetSchema(context, schema_lookup, OnEntryNotFound::RETURN_NULL);
+		optional_ptr<SchemaCatalogEntry> entry;
+		try {
+			auto parsed = QualifiedName::Parse(effective_schema);
+			EntryLookupInfo schema_lookup(CatalogType::SCHEMA_ENTRY, parsed);
+			entry = catalog.GetSchema(context, schema_lookup, OnEntryNotFound::RETURN_NULL);
+		} catch (ParserException &) {
+		}
 		if (!entry) {
 			EntryLookupInfo literal_lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(effective_schema)));
 			entry = catalog.GetSchema(context, literal_lookup, OnEntryNotFound::RETURN_NULL);
@@ -205,7 +221,7 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		throw CatalogException("Schema with name \"\" does not exist!");
 	}
 	if (has_table && table_name.empty()) {
-		throw BinderException("Table with name \"\" does not exist");
+		throw CatalogException("Table with name \"\" does not exist!");
 	}
 
 	auto &filter = result->filter;
