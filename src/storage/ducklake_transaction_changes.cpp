@@ -32,7 +32,8 @@ enum class ChangeType {
 	CREATED_BRANCH,
 	DROPPED_BRANCH,
 	MERGED_BRANCH,
-	EXPIRED_SNAPSHOT
+	EXPIRED_SNAPSHOT,
+	EXPIRED_TABLE
 };
 
 constexpr StringUtil::EnumStringLiteral CHANGE_TYPE_NAMES[] = {
@@ -63,7 +64,8 @@ constexpr StringUtil::EnumStringLiteral CHANGE_TYPE_NAMES[] = {
     {static_cast<uint32_t>(ChangeType::CREATED_BRANCH), "created_branch"},
     {static_cast<uint32_t>(ChangeType::DROPPED_BRANCH), "dropped_branch"},
     {static_cast<uint32_t>(ChangeType::MERGED_BRANCH), "merged_branch"},
-    {static_cast<uint32_t>(ChangeType::EXPIRED_SNAPSHOT), "expired_snapshot"}};
+    {static_cast<uint32_t>(ChangeType::EXPIRED_SNAPSHOT), "expired_snapshot"},
+    {static_cast<uint32_t>(ChangeType::EXPIRED_TABLE), "expired_table"}};
 
 //! A change that names a table or view by its id, with the set that collects it
 struct TableChange {
@@ -84,7 +86,8 @@ constexpr TableChange TABLE_CHANGES[] = {
     {ChangeType::REWRITE_DELETE, &SnapshotChangeInformation::tables_rewrite_delete},
     {ChangeType::INSERTED_INTO_TABLE_INLINED, &SnapshotChangeInformation::tables_inserted_inlined},
     {ChangeType::DELETED_FROM_TABLE_INLINED, &SnapshotChangeInformation::tables_deleted_inlined},
-    {ChangeType::FLUSHED_INLINE_DATA_FOR_TABLE, &SnapshotChangeInformation::tables_flushed_inlined}};
+    {ChangeType::FLUSHED_INLINE_DATA_FOR_TABLE, &SnapshotChangeInformation::tables_flushed_inlined},
+    {ChangeType::EXPIRED_TABLE, &SnapshotChangeInformation::expired_tables}};
 
 set<TableIndex> &ChangedTables(SnapshotChangeInformation &changes, ChangeType type) {
 	for (auto &change : TABLE_CHANGES) {
@@ -255,8 +258,8 @@ string SnapshotChangeInformation::WithoutExpiredSnapshots(const string &changes_
 	while (pos < changes_made.size()) {
 		auto start = pos;
 		auto entry = ParseChangeEntry(changes_made, pos);
-		if (entry.change_type == ChangeType::CREATED_BRANCH) {
-			// the target lists no branch that a snapshot of the merged branch created
+		if (entry.change_type == ChangeType::CREATED_BRANCH || entry.change_type == ChangeType::EXPIRED_TABLE) {
+			// the target lists no branch or branch-local table expiry from a merged branch
 			pos++;
 			continue;
 		}

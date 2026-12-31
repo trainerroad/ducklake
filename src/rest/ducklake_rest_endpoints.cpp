@@ -627,6 +627,9 @@ RESTSelectResponse DuckLakeRESTEndpoints::Select(DuckLakeRESTRequest &request, c
 	}
 	auto snapshot = request.GetSnapshot(parameters);
 	auto &table = GetTableEntry(request, snapshot, TableIndex(parameters.table_id));
+	if (!RESTIsNull(parameters.snapshot) || parameters.snapshot_id.IsValid()) {
+		request.transaction->VerifyTableSnapshotNotExpired(table, snapshot, true);
+	}
 	auto &metadata_manager = request.GetMetadataManager();
 	unique_ptr<FilterPushdownInfo> filters;
 	if (parameters.filters) {
@@ -724,6 +727,7 @@ RESTTableChangesResponse DuckLakeRESTEndpoints::TableChanges(DuckLakeRESTRequest
 	auto snapshot = request.GetSnapshot(parameters);
 	auto start_snapshot = request.GetSnapshot(parameters.start_snapshot, parameters.start_snapshot_id);
 	auto &table = GetTableEntry(request, snapshot, TableIndex(parameters.table_id));
+	request.transaction->VerifyTableChangeRangeNotExpired(table, start_snapshot, snapshot);
 	auto &metadata_manager = request.GetMetadataManager();
 	RESTTableChangesResponse result;
 	bool deletions = parameters.changes == "deletions";

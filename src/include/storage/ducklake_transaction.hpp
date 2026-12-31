@@ -374,6 +374,13 @@ public:
 	vector<DuckLakeSnapshotInfo> ExpirableSnapshots(const DuckLakeSnapshotFilter &filter);
 	//! Expires the snapshots the criterion selects and returns them
 	vector<DuckLakeSnapshotInfo> ExpireSnapshots(const DuckLakeSnapshotFilter &filter);
+	//! Throws if the table's history before snapshot has been expired on the attached branch lineage
+	void VerifyTableSnapshotNotExpired(const DuckLakeTableEntry &table, const DuckLakeSnapshot &snapshot,
+	                                   bool is_historical = true);
+	//! Throws if the table's change range [start_snapshot, end_snapshot] touches expired history
+	void VerifyTableChangeRangeNotExpired(const DuckLakeTableEntry &table, const DuckLakeSnapshot &start_snapshot,
+	                                      const DuckLakeSnapshot &end_snapshot,
+	                                      optional_ptr<const DuckLakeBranchChain> chain = nullptr);
 	//! Whether the commit writes a snapshot for the expiry of the transaction
 	bool ExpiresSnapshotsOnCommit() const;
 	void RemoveFilesScheduledForCleanup(const vector<DuckLakeFileForCleanup> &files);
@@ -619,6 +626,8 @@ private:
 	void ForgetSnapshotName(const string &name);
 	//! Fails when the expiry of this transaction removes the snapshot, the action names what was to be done with it
 	void CheckNotExpiredInTransaction(idx_t snapshot_id, const char *action);
+	//! Fails when any table visible at snapshot_id on chain already has expired history past snapshot_id
+	void CheckNoTableExpiredPastSnapshot(const DuckLakeBranchChain &chain, idx_t snapshot_id, const char *action);
 	//! Queues a branch that continues from the snapshot of its parent and notes whether that parent holds a name
 	void QueueNewBranch(const string &name, idx_t parent_id, idx_t parent_branch_snapshot,
 	                    const vector<DuckLakeBranchInfo> &branches);
@@ -649,7 +658,14 @@ private:
 	//! Makes the changed tag the one the transaction commits for the live tag
 	void ChangeSnapshotTag(const DuckLakeSnapshotTagInfo &tag, DuckLakeSnapshotTagInfo changed);
 	set<idx_t> TaggedSnapshotsInternal();
+	set<idx_t> ProtectedSnapshotsForExpiryInternal();
 	vector<DuckLakeSnapshotInfo> ExpirableSnapshotsInternal(const DuckLakeSnapshotFilter &filter);
+	void ComputeTableExpiriesInternal(const vector<DuckLakeTableExpiryTarget> &targets,
+	                                  const set<idx_t> &protected_snapshots, optional_idx oldest_remaining_after_global,
+	                                  map<TableIndex, idx_t> &out_new_expiries,
+	                                  vector<DuckLakeSnapshotInfo> *out_expired_snapshots = nullptr);
+	void InvalidateSchemaCachesForTableExpiries(const map<TableIndex, idx_t> &table_expiries);
+	optional_idx PendingTableMinSnapshot(TableIndex table_id) const;
 	vector<DuckLakeSnapshotInfo> ExpireSnapshotsNow(const DuckLakeSnapshotFilter &filter);
 	//! Whether the expiry time of the tag has passed at the start of the transaction
 	bool SnapshotTagExpired(const DuckLakeSnapshotTagInfo &tag) const;
@@ -711,6 +727,8 @@ private:
 	vector<DuckLakeSnapshotFilter> expiry_filters;
 	//! The snapshots the statements of this transaction expired, and the latest snapshot the first expiry saw
 	vector<DuckLakeSnapshotInfo> expired_in_transaction;
+	//! Per-table watermarks advanced by statements of this transaction (applied in-tx or deferred until commit)
+	map<TableIndex, idx_t> expired_table_expiries_in_transaction;
 	optional_idx expiry_snapshot_id;
 	//! Whether statements wrote to the metadata transaction, which a retried commit rolls back
 	bool metadata_written = false;

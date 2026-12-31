@@ -49,10 +49,9 @@ struct DuckLakeCommitContext {
 	std::function<DuckLakeExpiry(idx_t, idx_t)> get_expired_snapshots = [](idx_t, idx_t) {
 		return DuckLakeExpiry();
 	};
-	//! Deletes the metadata that only the expired snapshots referenced, after the batch that deleted them
-	std::function<void(const vector<DuckLakeSnapshotInfo> &)> cleanup_expired_snapshots =
-	    [](const vector<DuckLakeSnapshotInfo> &) {
-	    };
+	//! Deletes the metadata that only the expired snapshots or table watermarks referenced, after the batch
+	std::function<void(const DuckLakeExpiry &)> cleanup_expired_snapshots = [](const DuckLakeExpiry &) {
+	};
 	//! Whether expiring snapshots is the only change of the transaction
 	bool only_expires_snapshots = false;
 	//! Writes a delete file of a merged or rebased branch again with its snapshots above the fork moved by the offset

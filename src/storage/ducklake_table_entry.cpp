@@ -346,6 +346,7 @@ TableFunction DuckLakeTableEntry::GetScanFunctionById(ClientContext &context, un
 	auto &transaction = DuckLakeTransaction::Get(context, ParentCatalog());
 	DuckLakeFunctions::RestrictLateMaterialization(function, transaction);
 	auto snapshot = transaction.GetSnapshot(lookup_info.GetAtClause(), SnapshotBound::TIME_TRAVEL, context);
+	transaction.VerifyTableSnapshotNotExpired(*this, snapshot, lookup_info.GetAtClause() != nullptr);
 	auto function_info = DuckLakeFunctionInfo::Create(*this, transaction, snapshot);
 	function_info->include_local_changes = !lookup_info.GetAtClause();
 	function.function_info = std::move(function_info);
@@ -1473,7 +1474,7 @@ DuckLakeTableEntry::ParseTableOptions(ClientContext &context, DuckLakeCatalog &c
 			throw BinderException("Table option \"%s\" requires a value", entry.first);
 		}
 		auto option_value = DuckLakeUtil::ParseConfigOptionValue(context, option, value);
-		DuckLakeUtil::ValidateConfigOptionScope(option, false, true);
+		DuckLakeUtil::ValidateConfigOptionScope(option, false, true, catalog.GetDuckLakeVersion());
 		if (option == "skip_stats_columns") {
 			option_value = ResolveSkippedStatsColumns(columns, field_data, partition_data, table_name, value);
 		} else if (option == "data_inlining_row_limit" && std::stoull(option_value) > 0) {
@@ -1512,7 +1513,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	for (auto &entry : info.table_options) {
 		auto option = StringUtil::Lower(entry.GetIdentifierName());
 		DuckLakeUtil::ValidateConfigOptionName(option);
-		DuckLakeUtil::ValidateConfigOptionScope(option, false, true);
+		DuckLakeUtil::ValidateConfigOptionScope(option, false, true, ducklake_catalog.GetDuckLakeVersion());
 		if (option == "data_inlining_row_limit" && ducklake_catalog.DataInliningRowLimit(context, GetSchemaId()) > 0) {
 			DuckLakeUtil::ValidateCanEnableInlining(GetColumns(), ducklake_catalog, name);
 		}

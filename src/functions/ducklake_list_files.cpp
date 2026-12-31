@@ -86,6 +86,7 @@ static unique_ptr<FunctionData> DuckLakeListFilesBind(ClientContext &context, Ta
 	                             QueryErrorContext());
 	auto &ducklake_table = DuckLakeBaseMetadataFunction::GetTableEntry(context, catalog, schema, table_lookup);
 	auto snapshot = transaction.GetSnapshot(at_clause.get());
+	transaction.VerifyTableSnapshotNotExpired(ducklake_table, snapshot, at_clause != nullptr);
 
 	// fetch the file list
 	auto &metadata_manager = transaction.GetMetadataManager();

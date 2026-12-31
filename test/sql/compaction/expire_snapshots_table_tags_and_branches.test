@@ -1,0 +1,210 @@
+# name: test/sql/compaction/expire_snapshots_table_tags_and_branches.test
+# description: Per-table snapshot expiration respects snapshot tags and branches
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 0)
+
+# Tag snapshot 0 before table t even exists
+statement ok
+CALL ducklake_create_tag('dl', 'genesis', version => 0)
+
+# Snapshot 2: create table t
+statement ok
+CREATE TABLE dl.t(i INTEGER)
+
+# Snapshot 3: insert 1
+statement ok
+INSERT INTO dl.t VALUES (1)
+
+# Snapshot 4: delete 1, insert 2 (snap 5)
+statement ok
+DELETE FROM dl.t
+
+statement ok
+INSERT INTO dl.t VALUES (2)
+
+# Tag snapshot 5 (while t exists!)
+statement ok
+CALL ducklake_create_tag('dl', 'v5', version => 5)
+
+# Snapshot 7: delete 2, insert 3 (snap 8)
+statement ok
+DELETE FROM dl.t
+
+statement ok
+INSERT INTO dl.t VALUES (3)
+
+# Expiring t now: genesis tag at 0 does NOT block t (t didn't exist at 0),
+# while tag v5 at snapshot 5 clamps min_snapshot to 5!
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 't', older_than => now())
+
+query II
+SELECT table_id, min_snapshot FROM meta.ducklake_table_expiry
+----
+1	5
+
+# File from snapshot 3 (< 5) was removed; file from snapshot 5 (kept by tag v5) and snapshot 8 remain
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
+
+query I
+SELECT i FROM dl.t AT (VERSION => 'v5')
+----
+2
+
+statement error
+SELECT * FROM dl.t AT (VERSION => 3)
+----
+snapshots of this table before snapshot 5 have been expired
+
+# Tagging an already-expired snapshot (3) still refuses reading t through that tag
+statement ok
+CALL ducklake_create_tag('dl', 'late_tag', version => 3)
+
+statement error
+SELECT * FROM dl.t AT (VERSION => 'late_tag')
+----
+snapshots of this table before snapshot 5 have been expired
+
+# Creating a branch from snapshot 3 (where t existed and is expired before 5) is refused
+statement error
+CALL ducklake_create_branch('dl', 'bad_branch', version => 3)
+----
+one or more tables have expired snapshots before snapshot 5
+
+# Creating a branch from snapshot 0 (before t existed!) succeeds
+statement ok
+CALL ducklake_create_branch('dl', 'early_branch', version => 0)
+
+statement ok
+CALL ducklake_drop_branch('dl', 'early_branch')
+
+# Drop tags on main, then fork dev_old at historical snapshot 8 where tag v5 was still live
+statement ok
+CALL ducklake_drop_tag('dl', 'v5')
+
+statement ok
+CALL ducklake_drop_tag('dl', 'late_tag')
+
+statement ok
+CALL ducklake_create_branch('dl', 'dev_old', version => 8)
+
+# dev_old inherited tag v5 from snapshot 8, so main stays clamped at 5 while dev_old exists
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 't', older_than => now())
+
+query II
+SELECT branch_id, min_snapshot FROM meta.ducklake_table_expiry WHERE table_id = 1
+----
+0	5
+
+# Drop dev_old and create branch dev at HEAD (after v5 was dropped)
+statement ok
+CALL ducklake_drop_branch('dl', 'dev_old')
+
+statement ok
+SET VARIABLE dev_fork = (SELECT max(snapshot_id) FROM ducklake_snapshots('dl'))
+
+statement ok
+CALL ducklake_create_branch('dl', 'dev')
+
+# Main updates t: delete 3, insert 4
+statement ok
+DELETE FROM dl.t
+
+statement ok
+INSERT INTO dl.t VALUES (4)
+
+# Expiring t on main now advances past 5, and clamps at dev's fork snapshot!
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 't', older_than => now())
+
+query II
+SELECT branch_id, min_snapshot = getvariable('dev_fork')
+FROM meta.ducklake_table_expiry WHERE table_id = 1
+----
+0	true
+
+# dev still reads its forked data [3] cleanly!
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dev (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    BRANCH 'dev', DATA_INLINING_ROW_LIMIT 0)
+
+query I
+SELECT i FROM dev.t
+----
+3
+
+# dev writes and deletes on its own branch, then expires t on dev alone
+statement ok
+INSERT INTO dev.t VALUES (30)
+
+statement ok
+DELETE FROM dev.t WHERE i = 30
+
+statement ok
+INSERT INTO dev.t VALUES (31)
+
+statement ok
+CALL ducklake_expire_snapshots('dev', table_name => 't', older_than => now())
+
+# dev's own ended file was scheduled while main's snapshots & reads at dev_fork remain untouched
+query I
+SELECT list(i ORDER BY i) FROM dev.t
+----
+[3, 31]
+
+query I
+SELECT i FROM dl.t AT (VERSION => 16)
+----
+3
+
+statement error
+SELECT * FROM dev.t AT (VERSION => 16)
+----
+snapshots of this table before snapshot
+
+statement ok
+DETACH dev
+
+# Merging or rebasing a branch that expired table snapshots is refused to avoid leaving gaps on main
+statement error
+CALL ducklake_merge_branch('dl', 'dev')
+----
+it has expired table snapshots on the branch
+
+statement error
+CALL ducklake_rebase_branch('dl', 'dev')
+----
+it has expired table snapshots on the branch
+
+# Dropping dev releases main to advance past snapshot 8 and delete its old file
+statement ok
+CALL ducklake_drop_branch('dl', 'dev')
+
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 't', older_than => now())
+
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
+
+query I
+SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/t/*.parquet')
+----
+1
+
+query I
+SELECT i FROM dl.t
+----
+4

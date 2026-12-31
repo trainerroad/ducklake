@@ -164,6 +164,7 @@ Value DuckLakeSnapshotsFunction::ChangesMadeToValue(const string &changes_made) 
 		change_keys.emplace_back("snapshots_expired");
 		change_values.push_back(Value::LIST(LogicalType::VARCHAR, std::move(expired)));
 	}
+	PushIDChangeList(change_keys, change_values, other_changes.expired_tables, "tables_expired");
 
 	return Value::MAP(LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR), std::move(change_keys),
 	                  std::move(change_values));

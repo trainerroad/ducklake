@@ -1,0 +1,277 @@
+# name: test/sql/compaction/expire_snapshots_per_table.test
+# description: Per-table and per-schema snapshot expiration removes old files and blocks historical reads only for targeted tables
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 0)
+
+# Snapshot 1 & 2: create two tables
+statement ok
+CREATE TABLE dl.fast(i INTEGER)
+
+statement ok
+CREATE TABLE dl.slow(i INTEGER)
+
+# Snapshot 3 & 4: insert initial files
+statement ok
+INSERT INTO dl.fast VALUES (1), (2)
+
+statement ok
+INSERT INTO dl.slow VALUES (10), (20)
+
+# Snapshot 5 & 6: delete and replace data in both tables
+statement ok
+DELETE FROM dl.fast WHERE i = 1
+
+statement ok
+DELETE FROM dl.slow WHERE i = 10
+
+# Snapshot 7 & 8: full delete on fast (ends snapshot 3 data file) and insert new file
+statement ok
+DELETE FROM dl.fast WHERE i = 2
+
+statement ok
+INSERT INTO dl.fast VALUES (3)
+
+# Snapshot 9: full delete on slow and insert new file
+statement ok
+DELETE FROM dl.slow WHERE i = 20
+
+statement ok
+INSERT INTO dl.slow VALUES (30)
+
+# Both tables have 2 data files (one ended, one live) plus delete files
+query II
+SELECT table_id, count(*) FROM meta.ducklake_data_file GROUP BY table_id ORDER BY table_id
+----
+1	2
+2	2
+
+# Dry run on table fast shows snapshots 0..9 will be expired for fast (latest snapshot 10 kept)
+query I
+SELECT list(snapshot_id ORDER BY snapshot_id) FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => now(), dry_run => true)
+----
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+# Dry run leaves ducklake_table_expiry empty
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry
+----
+0
+
+# Rollback reverts per-table expiry cleanly
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => now())
+----
+10
+
+# Inside the transaction, slow stays readable while historical read on fast is already blocked
+query I
+SELECT list(i ORDER BY i) FROM dl.slow AT (VERSION => 4)
+----
+[10, 20]
+
+statement error
+SELECT * FROM dl.fast AT (VERSION => 3)
+----
+snapshots of this table before snapshot 10 have been expired
+
+statement ok
+ROLLBACK
+
+# After rollback, fast at version 3 is readable again and no files were scheduled for deletion
+query I
+SELECT list(i ORDER BY i) FROM dl.fast AT (VERSION => 3)
+----
+[1, 2]
+
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry
+----
+0
+
+query I
+SELECT count(*) FROM meta.ducklake_files_scheduled_for_deletion
+----
+0
+
+# Capture timestamp of snapshot 7 so we can expire fast up to snapshot 8 (keeping snapshots 8..10)
+statement ok
+SET VARIABLE snap8_ts = (SELECT snapshot_time FROM ducklake_snapshots('dl') WHERE snapshot_id = 8)
+
+query I
+SELECT list(snapshot_id ORDER BY snapshot_id)
+FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => getvariable('snap8_ts'))
+----
+[0, 1, 2, 3, 4, 5, 6, 7]
+
+# Calling again with the same timestamp is a no-op and commits no new snapshot
+query I
+SELECT count(*) FROM ducklake_expire_snapshots('dl', table_name => 'fast', older_than => getvariable('snap8_ts'))
+----
+0
+
+# Expiry recorded min_snapshot = 8 for fast (table_id 1) and committed a snapshot with tables_expired=[1]
+query III
+SELECT branch_id, table_id, min_snapshot FROM meta.ducklake_table_expiry
+----
+0	1	8
+
+query I
+SELECT changes FROM ducklake_snapshots('dl') WHERE snapshot_id = 11
+----
+{tables_expired=[1]}
+
+# Global snapshots were NOT deleted
+query I
+SELECT count(*) FROM ducklake_snapshots('dl') WHERE snapshot_id <= 10
+----
+11
+
+# fast's old data file + delete file were removed and scheduled; slow kept all its files
+query II
+SELECT table_id, count(*) FROM meta.ducklake_data_file GROUP BY table_id ORDER BY table_id
+----
+1	1
+2	2
+
+query I
+SELECT count(*) FROM meta.ducklake_files_scheduled_for_deletion
+----
+2
+
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
+
+# fast physical directory now has only 1 file; slow keeps all 3 (2 data + 1 delete)
+query II
+SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/fast/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/slow/*.parquet'))
+----
+1	3
+
+# Historical reads on fast < 8 fail via AT VERSION, AT TIMESTAMP, ducklake_list_files, and change feeds
+statement error
+SELECT * FROM dl.fast AT (VERSION => 3)
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement error
+SELECT * FROM dl.fast AT (VERSION => 7)
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement ok
+SET VARIABLE snap4_ts = (SELECT snapshot_time FROM ducklake_snapshots('dl') WHERE snapshot_id = 4)
+
+statement error
+SELECT * FROM dl.fast AT (TIMESTAMP => getvariable('snap4_ts'))
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement error
+SELECT * FROM ducklake_list_files('dl', 'fast', snapshot_version => 3)
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement error
+SELECT * FROM ducklake_table_insertions('dl', 'main', 'fast', 3, 10)
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement error
+SELECT * FROM ducklake_table_deletions('dl', 'main', 'fast', 8, 10)
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement error
+SELECT * FROM ducklake_table_changes('dl', 'main', 'fast', 8, 10)
+----
+snapshots of this table before snapshot 8 have been expired
+
+# Reads on fast >= 8 succeed, and change feeds starting > 8 succeed
+query I
+SELECT i FROM dl.fast AT (VERSION => 8)
+----
+3
+
+query I
+SELECT count(*) FROM ducklake_list_files('dl', 'fast', snapshot_version => 8)
+----
+1
+
+query I
+SELECT count(*) FROM ducklake_table_changes('dl', 'main', 'fast', 9, 10)
+----
+0
+
+query I
+SELECT i FROM dl.fast
+----
+3
+
+# Meanwhile slow retains full time-travel and change-feed history across all snapshots
+query I
+SELECT list(i ORDER BY i) FROM dl.slow AT (VERSION => 4)
+----
+[10, 20]
+
+query I
+SELECT list(i ORDER BY i) FROM dl.slow AT (VERSION => 6)
+----
+[20]
+
+query I
+SELECT count(*) FROM ducklake_list_files('dl', 'slow', snapshot_version => 4)
+----
+1
+
+query II
+SELECT snapshot_id, i FROM ducklake_table_deletions('dl', 'main', 'slow', 5, 9) ORDER BY snapshot_id, i
+----
+6	10
+9	20
+
+# ATTACH at a historical snapshot (< 8) allows reading slow but refuses fast
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl_old (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files',
+    SNAPSHOT_VERSION 4, READ_ONLY)
+
+query I
+SELECT list(i ORDER BY i) FROM dl_old.slow
+----
+[10, 20]
+
+statement error
+SELECT * FROM dl_old.fast
+----
+snapshots of this table before snapshot 8 have been expired
+
+statement ok
+DETACH dl_old
+
+# Global expiry past min_snapshot prunes redundant ducklake_table_expiry rows
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => now())
+
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry
+----
+0
+
+query II
+SELECT (SELECT list(i ORDER BY i) FROM dl.fast), (SELECT list(i ORDER BY i) FROM dl.slow)
+----
+[3]	[30]

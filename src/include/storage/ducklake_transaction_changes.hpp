@@ -53,6 +53,8 @@ struct TransactionChangeInformation {
 	case_insensitive_set_t merged_branches;
 	//! The snapshots the commit expires, read in each commit attempt
 	set<idx_t> expired_snapshots;
+	//! The tables whose history watermarks the commit advances, read in each commit attempt
+	set<TableIndex> expired_tables;
 
 	//! Whether the commit changes catalog-wide names, which every commit attempt validates
 	bool HasRefChanges() const {
@@ -122,6 +124,7 @@ struct SnapshotChangeInformation {
 	case_insensitive_set_t dropped_branches;
 	case_insensitive_set_t merged_branches;
 	set<idx_t> expired_snapshots;
+	set<TableIndex> expired_tables;
 	static SnapshotChangeInformation ParseChangesMade(const string &changes_made);
 	//! Whether a change list holds an entry that a cherry pick does not take, the first such entry is returned
 	static bool FindChangeNotPicked(const string &changes_made, string &entry);

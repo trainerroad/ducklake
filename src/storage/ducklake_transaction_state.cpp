@@ -1557,6 +1557,10 @@ void DuckLakeTransactionState::PlanBranchMerge(DuckLakeBranchMerge &merge, const
 	bool wrote_texts = false;
 	for (const auto &side : own) {
 		const auto &changes = side.changes;
+		if (!changes.expired_tables.empty()) {
+			throw InvalidInputException("Cannot %s branch \"%s\", it has expired table snapshots on the branch",
+			                            merge.Verb(), name);
+		}
 		wrote_texts |= !changes.created_tables.empty() || !changes.created_scalar_macros.empty() ||
 		               !changes.created_table_macros.empty() || !changes.altered_tables.empty() ||
 		               !changes.altered_views.empty();
@@ -2255,6 +2259,9 @@ string DuckLakeTransactionState::WriteSnapshotChanges(DuckLakeCommitState &commi
 	}
 	for (auto &snapshot_id : changes.expired_snapshots) {
 		changes_made.push_back("expired_snapshot:" + to_string(snapshot_id));
+	}
+	for (auto &table_id : changes.expired_tables) {
+		changes_made.push_back("expired_table:" + to_string(table_id.index));
 	}
 	SnapshotChangeInfo change_info;
 	change_info.changes_made = StringUtil::Join(changes_made, ",");
@@ -5544,13 +5551,17 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 			auto &expired_snapshots = expiry.snapshots;
 			// a commit of options alone, or of an expiry with nothing left to expire, writes no snapshot
 			wrote_snapshot = context.write_snapshot &&
-			                 (!expired_snapshots.empty() || !expiry.tags.empty() || !context.only_expires_snapshots);
+			                 (!expired_snapshots.empty() || !expiry.tags.empty() || !expiry.table_expiries.empty() ||
+			                  !context.only_expires_snapshots);
 			if (!wrote_snapshot && !context.locks_config_options) {
 				CommitMetadata(*this, context, error_after_commit, commit_sent);
 				break;
 			}
 			for (auto &snapshot : expired_snapshots) {
 				attempt_changes.expired_snapshots.insert(snapshot.id);
+			}
+			for (auto &entry : expiry.table_expiries) {
+				attempt_changes.expired_tables.insert(entry.first);
 			}
 			for (auto &tag : expiry.tags) {
 				attempt_changes.dropped_snapshot_tags.insert(tag.name);
@@ -5606,6 +5617,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 					batch_queries +=
 					    DuckLakeMetadataManager::DeleteSnapshotsSql(expired_snapshots, context.SupportsBranching());
 				}
+				if (!expiry.table_expiries.empty()) {
+					batch_queries += DuckLakeMetadataManager::WriteTableExpiriesSql(expiry.table_expiries);
+				}
 				for (auto &tag : expiry.tags) {
 					batch_queries += DuckLakeMetadataManager::EndSnapshotTagSql(tag, context.commit_chain);
 				}
@@ -5630,8 +5644,8 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 				batch_failed = true;
 				commit_error.Throw("Failed to flush changes into DuckLake: ");
 			}
-			if (!expired_snapshots.empty()) {
-				context.cleanup_expired_snapshots(expired_snapshots);
+			if (!expired_snapshots.empty() || !expiry.table_expiries.empty()) {
+				context.cleanup_expired_snapshots(expiry);
 			}
 			flushed_inlined = !flushed_inlined_tables.empty();
 			context.flush_cache_if_pending();

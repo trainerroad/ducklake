@@ -50,6 +50,7 @@ CREATE MACRO call_read(query, branch, head, target) AS CASE
         'ducklake_snapshot WHERE ' || chain_of(branch) || ');%' THEN 'head of the branch'
     WHEN query LIKE '%WHERE snapshot_id = ' || target || ' AND snapshot_id <= ' || head || ' AND (' ||
         chain_of(branch) || ');%' THEN 'target'
+    WHEN query LIKE '%FROM %ducklake_table_expiry te WHERE%' THEN 'table expiries'
     ELSE query END
 
 # a commit attempt starts with the read of the changes of main above snapshot 3
@@ -199,7 +200,7 @@ query I
 SELECT list(call_read(query, 1, 4, 2) ORDER BY timestamp) FROM duckdb_logs_parsed('DuckLakeMetadata')
 WHERE timestamp < attempt_start()
 ----
-[head of main, branch rows, head of the branch, target]
+[head of main, branch rows, head of the branch, target, table expiries]
 
 # its head read is the statement of the read by name and its target read the statement of the attach, text by text
 query I
@@ -231,13 +232,13 @@ FROM (SELECT timestamp, CASE WHEN query LIKE '%c.snapshot_id > 3 AND c.branch_id
 ----
 [changes of main, branch rows, target, head of the old id, highest id, inlined tables, batch]
 
-# the batch holds the 35 statements of the pair, four inserts and 31 deletes, and no update
+# the batch holds the 36 statements of the pair, four inserts and 32 deletes, and no update
 query IIII
 SELECT count(*), list(regexp_extract_all(query, 'INSERT INTO \S+\.(ducklake_\w+)', 1)),
     list(len(regexp_extract_all(query, 'DELETE FROM '))), bool_or(regexp_matches(query, '\bUPDATE\b'))
 FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE regexp_matches(query, 'DELETE FROM \S+ducklake_branch\b')
 ----
-1	[[ducklake_snapshot, ducklake_branch, ducklake_snapshot_changes, ducklake_snapshot_changes]]	[31]	false
+1	[[ducklake_snapshot, ducklake_branch, ducklake_snapshot_changes, ducklake_snapshot_changes]]	[32]	false
 
 # it writes snapshot 4 of main, deletes by the old id 1, gives the name the id 2 and takes the key above the old head 4
 query IIIII
@@ -249,7 +250,7 @@ SELECT query LIKE '%ducklake_snapshot (snapshot_id, snapshot_time, schema_versio
     query LIKE '%VALUES (4, %created_branch:"dev",dropped_branch:"dev"%, NULL, NULL, NULL, 0)%'
 FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE regexp_matches(query, 'DELETE FROM \S+ducklake_branch\b')
 ----
-true	43	true	true	true
+true	44	true	true	true
 
 # the statements stand in the order of a drop and a creation
 query I
@@ -382,7 +383,7 @@ query I
 SELECT list(call_read(query, 2, 5, 4) ORDER BY timestamp) FROM duckdb_logs_parsed('DuckLakeMetadata')
 WHERE timestamp < attempt_start()
 ----
-[head of main, branch rows, head of the branch, target]
+[head of main, branch rows, head of the branch, target, table expiries]
 
 # the attempt reads the rows of the first half but the list of the inlined tables, no row is deleted
 query I
@@ -509,10 +510,11 @@ SELECT list(CASE WHEN query = getvariable('time_read') THEN 'target by time'
         WHEN query LIKE '%SELECT branch_id, branch_name, parent_id, parent_branch_snapshot%FROM %ducklake_branch;%'
             THEN 'branch rows'
         WHEN query LIKE '%OR branch_id = 3) AND snapshot_id = (SELECT MAX(snapshot_id) FROM %' THEN 'head of the branch'
+        WHEN query LIKE '%FROM %ducklake_table_expiry te WHERE%' THEN 'table expiries'
         ELSE query END ORDER BY timestamp)
 FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE timestamp < attempt_start()
 ----
-[head of main, branch rows, head of the branch, target by time, expiries behind the target]
+[head of main, branch rows, head of the branch, target by time, expiries behind the target, table expiries]
 
 # snapshot 3 lies below the snapshot the id 3 continues from, its row is deleted and the row of the id 2 stays
 query IIII
