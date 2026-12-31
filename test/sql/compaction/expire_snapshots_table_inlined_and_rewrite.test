@@ -1,0 +1,104 @@
+# name: test/sql/compaction/expire_snapshots_table_inlined_and_rewrite.test
+# description: Per-table snapshot expiration cleans up unreachable inlined rows, inlined deletions, and rewritten files
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 100)
+
+# Part 1: Inlined data cleanup per table
+statement ok
+CREATE TABLE dl.inlined_fast(i INTEGER)
+
+statement ok
+CREATE TABLE dl.inlined_slow(i INTEGER)
+
+statement ok
+INSERT INTO dl.inlined_fast VALUES (1), (2)
+
+statement ok
+INSERT INTO dl.inlined_slow VALUES (10), (20)
+
+statement ok
+DELETE FROM dl.inlined_fast WHERE i = 1
+
+statement ok
+DELETE FROM dl.inlined_slow WHERE i = 10
+
+# Both inlined payload tables currently hold 2 rows (live + deleted version)
+query II
+SELECT (SELECT count(*) FROM meta.ducklake_inlined_data_1_1),
+       (SELECT count(*) FROM meta.ducklake_inlined_data_2_2)
+----
+2	2
+
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 'inlined_fast', older_than => now())
+
+# inlined_fast deleted its unreachable row and visibility end; inlined_slow kept its historical row!
+query III
+SELECT (SELECT count(*) FROM meta.ducklake_inlined_data_1_1),
+       (SELECT count(*) FROM meta.ducklake_inlined_data_visibility WHERE table_id = 1),
+       (SELECT count(*) FROM meta.ducklake_inlined_data_2_2)
+----
+1	0	2
+
+query I
+SELECT list(i ORDER BY i) FROM dl.inlined_slow AT (VERSION => 4)
+----
+[10, 20]
+
+query I
+SELECT i FROM dl.inlined_fast
+----
+2
+
+# Part 2: Rewritten data files release when table watermark passes rewrite snapshot
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 0)
+
+statement ok
+CREATE TABLE dl.rewritten(i INTEGER)
+
+statement ok
+INSERT INTO dl.rewritten VALUES (1), (2), (3)
+
+statement ok
+DELETE FROM dl.rewritten WHERE i = 1
+
+statement ok
+CALL ducklake_rewrite_data_files('dl', 'rewritten', delete_threshold => 0)
+
+# Advance one more snapshot so the rewrite snapshot is no longer the latest snapshot
+statement ok
+INSERT INTO dl.rewritten VALUES (4)
+
+query I
+SELECT count(*) FROM meta.ducklake_data_file WHERE table_id = 3
+----
+3
+
+# Expiring rewritten past its rewrite snapshot releases the superseded pre-rewrite data file + delete file
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 'rewritten', older_than => now())
+
+query I
+SELECT count(*) FROM meta.ducklake_data_file WHERE table_id = 3
+----
+2
+
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
+
+query I
+SELECT list(i ORDER BY i) FROM dl.rewritten
+----
+[2, 3, 4]

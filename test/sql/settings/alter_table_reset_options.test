@@ -179,7 +179,7 @@ ALTER TABLE ducklake.t1 RESET (nonexistent_option)
 Unsupported option nonexistent_option
 
 statement error
-ALTER TABLE ducklake.t1 RESET (expire_older_than)
+ALTER TABLE ducklake.t1 RESET (delete_older_than)
 ----
 can only be set globally
 

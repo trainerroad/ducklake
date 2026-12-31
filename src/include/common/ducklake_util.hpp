@@ -10,6 +10,7 @@
 
 #include "duckdb/parser/parsed_expression.hpp"
 
+#include "common/ducklake_version.hpp"
 #include "common/index.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -133,7 +134,8 @@ public:
 	static void SetExtensionSetting(ClientContext &context, const string &name, const Value &value);
 
 	static string ParseConfigOptionValue(ClientContext &context, const string &option, const Value &val);
-	static void ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table);
+	static void ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table,
+	                                      DuckLakeVersion version);
 	static void ValidateConfigOptionName(const string &option);
 	//! The description of a config option, NULL if DuckLake does not know the option
 	static Value GetConfigOptionDescription(const string &option);

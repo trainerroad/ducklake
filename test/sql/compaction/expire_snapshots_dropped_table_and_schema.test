@@ -1,0 +1,146 @@
+# name: test/sql/compaction/expire_snapshots_dropped_table_and_schema.test
+# description: Per-table and per-schema expiration immediately purges dropped tables and dropped schemas while keeping global snapshots
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE SCHEMA dl.gold_shadow
+
+statement ok
+CREATE TABLE dl.gold_shadow.a(i INTEGER)
+
+statement ok
+CREATE TABLE dl.gold_shadow.b(i INTEGER)
+
+statement ok
+CREATE TABLE dl.kept(i INTEGER)
+
+statement ok
+CREATE TABLE dl.old_staging(i INTEGER)
+
+statement ok
+INSERT INTO dl.gold_shadow.a VALUES (1), (2)
+
+statement ok
+INSERT INTO dl.gold_shadow.b VALUES (3), (4)
+
+statement ok
+INSERT INTO dl.kept VALUES (100)
+
+statement ok
+INSERT INTO dl.old_staging VALUES (999)
+
+statement ok
+CALL dl.set_option('parquet_compression', 'zstd', table_name => 'old_staging')
+
+statement ok
+COMMENT ON TABLE dl.old_staging IS 'drop me cleanly'
+
+# Warm the schema cache at snapshot 10 for old_staging before dropping it
+query I
+SELECT i FROM dl.old_staging AT (VERSION => 10)
+----
+999
+
+# Create table t1, rename to t2, then create and drop a new t1 to test rename safety
+statement ok
+CREATE TABLE dl.t1(i INTEGER)
+
+statement ok
+INSERT INTO dl.t1 VALUES (42)
+
+statement ok
+ALTER TABLE dl.t1 RENAME TO t2
+
+statement ok
+CREATE TABLE dl.t1(i INTEGER)
+
+statement ok
+INSERT INTO dl.t1 VALUES (77)
+
+statement ok
+DROP TABLE dl.t1
+
+# Drop old_staging and the entire gold_shadow schema
+statement ok
+DROP TABLE dl.old_staging
+
+statement ok
+DROP SCHEMA dl.gold_shadow CASCADE
+
+# Expire dropped table old_staging by name
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 'old_staging', older_than => now())
+
+# old_staging is completely purged from metadata, its table option, its comment tag, and its expiry watermark are gone
+query IIII
+SELECT (SELECT count(*) FROM meta.ducklake_table WHERE table_name = 'old_staging'),
+       (SELECT count(*) FROM dl.options() WHERE option_name = 'parquet_compression'),
+       (SELECT count(*) FROM meta.ducklake_tag WHERE value = 'drop me cleanly'),
+       (SELECT count(*) FROM meta.ducklake_table_expiry)
+----
+0	0	0	0
+
+# Cached historical schema version 10 was invalidated, so old_staging at version 10 is now gone
+statement error
+SELECT * FROM dl.old_staging AT (VERSION => 10)
+----
+does not exist
+
+# Expire dropped t1: purges dropped t1 without touching renamed live table t2 or leaving expiry rows
+statement ok
+CALL ducklake_expire_snapshots('dl', table_name => 't1', older_than => now())
+
+query I
+SELECT i FROM dl.t2
+----
+42
+
+query I
+SELECT i FROM dl.t1 AT (VERSION => 12)
+----
+42
+
+query I
+SELECT i FROM dl.t2 AT (VERSION => 13)
+----
+42
+
+# Expire entire dropped gold_shadow schema
+statement ok
+CALL ducklake_expire_snapshots('dl', schema => 'gold_shadow', older_than => now())
+
+# All tables of gold_shadow and their expiry rows are purged cleanly
+query II
+SELECT (SELECT count(*) FROM meta.ducklake_table WHERE table_name IN ('a', 'b')),
+       (SELECT count(*) FROM meta.ducklake_table_expiry)
+----
+0	0
+
+# Clean up physical files: gold_shadow and old_staging files are deleted while kept and t2 remain
+statement ok
+CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
+
+query III
+SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/gold_shadow/**/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/old_staging/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/kept/*.parquet'))
+----
+0	0	1
+
+# Global snapshots were preserved and kept is still readable at snapshot 9
+query I
+SELECT i FROM dl.kept AT (VERSION => 9)
+----
+100

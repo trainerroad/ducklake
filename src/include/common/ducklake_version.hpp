@@ -48,6 +48,10 @@ inline bool SupportsRowVisibility(DuckLakeVersion version) {
 inline bool SupportsColumnMappingKey(DuckLakeVersion version) {
 	return version >= DuckLakeVersion::V2_0_DEV1;
 }
+//! Whether per-table snapshot expiration watermarks are stored in ducklake_table_expiry, the layout of 2.0
+inline bool SupportsTableExpiry(DuckLakeVersion version) {
+	return version >= DuckLakeVersion::V2_0_DEV1;
+}
 
 DuckLakeVersion DuckLakeVersionFromString(const string &version_str);
 //! The versions this build attaches without a migration, the releases and the version it writes

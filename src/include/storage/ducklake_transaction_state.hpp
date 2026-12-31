@@ -49,10 +49,9 @@ struct DuckLakeCommitContext {
 	std::function<DuckLakeExpiry(idx_t, idx_t)> get_expired_snapshots = [](idx_t, idx_t) {
 		return DuckLakeExpiry();
 	};
-	//! Deletes the metadata that only the expired snapshots referenced, after the batch that deleted them
-	std::function<void(const vector<DuckLakeSnapshotInfo> &)> cleanup_expired_snapshots =
-	    [](const vector<DuckLakeSnapshotInfo> &) {
-	    };
+	//! Deletes the metadata that only the expired snapshots or table watermarks referenced, after the batch
+	std::function<void(const DuckLakeExpiry &)> cleanup_expired_snapshots = [](const DuckLakeExpiry &) {
+	};
 	//! Whether expiring snapshots is the only change of the transaction
 	bool only_expires_snapshots = false;
 	//! Writes a delete file of a merged or rebased branch again with its snapshots above the fork moved by the offset
@@ -373,7 +372,9 @@ public:
 	//! Checks the branch changes again by the branch rows as they stand now, for a refusal that rests on later reads
 	void RecheckBranchConflicts(const DuckLakeCommitContext &context) const;
 	//! Fails when a new branch continues from a snapshot that was expired, or dropped with its branch, meanwhile
-	void CheckBranchForksExist(const DuckLakeCommitContext &context) const;
+	void CheckBranchForksExist(const DuckLakeCommitContext &context, const vector<DuckLakeBranchInfo> &branches,
+	                           const map<idx_t, unique_ptr<DuckLakeSnapshot>> &parent_heads,
+	                           const DuckLakeSnapshot &latest_snapshot) const;
 	//! The newest snapshot row of each parent other than main that can take a snapshot for a new branch
 	map<idx_t, unique_ptr<DuckLakeSnapshot>> ParentHeads(const DuckLakeCommitContext &context) const;
 	//! The next snapshot of each such parent that holds a name, with the counters of its newest snapshot row

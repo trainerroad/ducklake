@@ -150,11 +150,6 @@ ALTER TABLE ducklake.t2 SET (parquet_compression = 'nope')
 Unsupported codec
 
 statement error
-ALTER TABLE ducklake.t2 SET (expire_older_than = '1 day')
-----
-can only be set globally
-
-statement error
 ALTER TABLE ducklake.t2 SET (delete_older_than = '1 day')
 ----
 can only be set globally

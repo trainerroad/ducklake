@@ -1,0 +1,207 @@
+# name: test/sql/compaction/expire_snapshots_scoped_options.test
+# description: Scoped expire_older_than options at table and schema level work with ducklake_expire_snapshots and CHECKPOINT
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE SCHEMA dl.silver
+
+statement ok
+CREATE SCHEMA dl.gold
+
+# Table created with inline WITH option
+statement ok
+CREATE TABLE dl.silver.telemetry(i INTEGER) WITH (expire_older_than = '0 seconds')
+
+statement ok
+CREATE TABLE dl.silver.other(i INTEGER)
+
+statement ok
+CREATE TABLE dl.gold.ledger(i INTEGER)
+
+statement ok
+CREATE TABLE dl.gold.normal(i INTEGER)
+
+# Schema-scoped option on silver, table-scoped option on gold.ledger via ALTER TABLE SET
+statement ok
+CALL dl.set_option('expire_older_than', '30 days', schema => 'silver')
+
+statement ok
+ALTER TABLE dl.gold.ledger SET (expire_older_than = '60 days')
+
+query IIII
+SELECT option_name, value, scope, scope_entry FROM dl.options()
+WHERE option_name = 'expire_older_than'
+ORDER BY scope, scope_entry
+----
+expire_older_than	30 days	SCHEMA	silver
+expire_older_than	60 days	TABLE	gold.ledger
+expire_older_than	0 seconds	TABLE	silver.telemetry
+
+# Populate and overwrite all four tables so each has an ended historical file
+statement ok
+INSERT INTO dl.silver.telemetry VALUES (1)
+
+statement ok
+INSERT INTO dl.silver.other VALUES (1)
+
+statement ok
+INSERT INTO dl.gold.ledger VALUES (1)
+
+statement ok
+INSERT INTO dl.gold.normal VALUES (1)
+
+statement ok
+DELETE FROM dl.silver.telemetry
+
+statement ok
+INSERT INTO dl.silver.telemetry VALUES (2)
+
+statement ok
+DELETE FROM dl.silver.other
+
+statement ok
+INSERT INTO dl.silver.other VALUES (2)
+
+statement ok
+DELETE FROM dl.gold.ledger
+
+statement ok
+INSERT INTO dl.gold.ledger VALUES (2)
+
+statement ok
+DELETE FROM dl.gold.normal
+
+statement ok
+INSERT INTO dl.gold.normal VALUES (2)
+
+# Case 1: Global expire_older_than is UNSET; only silver.telemetry has '0 seconds' (overriding silver's 30 days)
+# Dry run previews the snapshots that will be expired for silver.telemetry
+query I
+SELECT count(*) > 0 FROM ducklake_expire_snapshots('dl', dry_run => true)
+----
+true
+
+query I
+SELECT count(*) > 0 FROM ducklake_expire_snapshots('dl')
+----
+true
+
+# Global snapshots are all preserved, while silver.telemetry's old file was removed
+query I
+SELECT count(*) FROM ducklake_snapshots('dl') WHERE snapshot_id <= 18
+----
+19
+
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry
+----
+1
+
+query I
+SELECT count(*) FROM meta.ducklake_files_scheduled_for_deletion
+----
+1
+
+statement error
+SELECT * FROM dl.silver.telemetry AT (VERSION => 10)
+----
+snapshots of this table before snapshot
+
+# silver.other (30 days), gold.ledger (60 days), and gold.normal (unset) keep their historical snapshots
+query III
+SELECT (SELECT i FROM dl.silver.other AT (VERSION => 10)),
+       (SELECT i FROM dl.gold.ledger AT (VERSION => 10)),
+       (SELECT i FROM dl.gold.normal AT (VERSION => 10))
+----
+1	1	1
+
+# Case 2: Global expire_older_than = '0 seconds' while gold.ledger has LONGER retention ('60 days')
+# and silver has '30 days' -> global snapshots are retained for gold.ledger, while gold.normal expires via watermark
+statement ok
+CALL dl.set_option('expire_older_than', '0 seconds')
+
+statement ok
+CALL dl.set_option('delete_older_than', '0 seconds')
+
+# CHECKPOINT calls ducklake_expire_snapshots and ducklake_cleanup_old_files automatically
+statement ok
+CHECKPOINT dl
+
+# Global snapshots still exist (protected by gold.ledger's 60 days), while gold.normal expired!
+query I
+SELECT count(*) FROM ducklake_snapshots('dl') WHERE snapshot_id <= 18
+----
+19
+
+statement error
+SELECT * FROM dl.gold.normal AT (VERSION => 10)
+----
+snapshots of this table before snapshot
+
+# silver.other (30 days) and gold.ledger (60 days) are STILL readable at snapshot 10!
+query II
+SELECT (SELECT i FROM dl.silver.other AT (VERSION => 10)),
+       (SELECT i FROM dl.gold.ledger AT (VERSION => 10))
+----
+1	1
+
+# Physical files of telemetry and gold.normal were cleaned up by CHECKPOINT; silver.other and gold.ledger keep both
+query IIII
+SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/silver/telemetry/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/gold/normal/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/silver/other/*.parquet')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/gold/ledger/*.parquet'))
+----
+1	1	2	2
+
+# Case 3: Scoped call without older_than resolves schema/table expire_older_than
+statement ok
+CALL dl.set_option('expire_older_than', '0 seconds', schema => 'silver')
+
+statement ok
+CALL ducklake_expire_snapshots('dl', schema => 'silver')
+
+statement error
+SELECT * FROM dl.silver.other AT (VERSION => 10)
+----
+snapshots of this table before snapshot
+
+# gold.ledger is still protected by its 60 days option
+query I
+SELECT i FROM dl.gold.ledger AT (VERSION => 10)
+----
+1
+
+# Case 4: Resetting gold.ledger's override lets global expire_older_than ('1 millisecond') expire global snapshots
+statement ok
+ALTER TABLE dl.gold.ledger RESET (expire_older_than)
+
+statement ok
+CALL ducklake_expire_snapshots('dl')
+
+query I
+SELECT count(*) FROM meta.ducklake_table_expiry
+----
+0
+
+query IIII
+SELECT (SELECT i FROM dl.silver.telemetry),
+       (SELECT i FROM dl.silver.other),
+       (SELECT i FROM dl.gold.ledger),
+       (SELECT i FROM dl.gold.normal)
+----
+2	2	2	2

@@ -330,6 +330,12 @@ struct SnapshotDeletedFromFiles {
 	set<DataFileIndex> deleted_from_files;
 };
 
+//! Per-table snapshot expiration target with its cutoff timestamp
+struct DuckLakeTableExpiryTarget {
+	TableIndex table_id;
+	timestamp_tz_t older_than;
+};
+
 //! Selects snapshots, an empty filter selects all snapshots
 struct DuckLakeSnapshotFilter {
 	//! Exclude the latest snapshot, which can never be expired
@@ -343,6 +349,10 @@ struct DuckLakeSnapshotFilter {
 	optional_idx branch_id;
 	//! Only the snapshots in the view of the attached chain
 	bool chain_only = false;
+	//! When true, only table_targets advance their watermarks and global snapshots are kept
+	bool scoped_to_tables = false;
+	//! Per-table expiry targets evaluated on the attached branch
+	vector<DuckLakeTableExpiryTarget> table_targets;
 };
 
 struct DuckLakeSnapshotInfo {
@@ -557,6 +567,8 @@ struct DuckLakeExpiry {
 	vector<DuckLakeSnapshotInfo> snapshots;
 	//! The tags of the attached branch whose expiry time has passed
 	vector<DuckLakeSnapshotTagInfo> tags;
+	//! Per-table watermarks (table_id -> new min_snapshot) advanced on the attached branch
+	map<TableIndex, idx_t> table_expiries;
 };
 
 struct DuckLakeViewColumnTag {

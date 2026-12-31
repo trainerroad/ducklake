@@ -12,7 +12,12 @@ static unique_ptr<FunctionData> DuckLakeTableInfoBind(ClientContext &context, Ta
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
 
 	auto &metadata_manager = transaction.GetMetadataManager();
-	auto tables = metadata_manager.GetTableSizes(transaction.GetSnapshot());
+	auto snapshot = transaction.GetSnapshot();
+	if (catalog.CatalogSnapshot()) {
+		transaction.CheckNoTableExpiredPastSnapshot(catalog.AttachedChain(), snapshot.snapshot_id,
+		                                            "read table info at");
+	}
+	auto tables = metadata_manager.GetTableSizes(snapshot);
 	transaction.VerifyAttachedBranchRow();
 	auto result = make_uniq<MetadataBindData>();
 	for (auto &table_info : tables) {

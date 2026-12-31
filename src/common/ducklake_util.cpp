@@ -881,11 +881,14 @@ string DuckLakeUtil::ParseConfigOptionValue(ClientContext &context, const string
 	return FindConfigOption(option)->parser(context, option, val);
 }
 
-void DuckLakeUtil::ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table) {
-	if ((has_schema || has_table) &&
-	    (option == "expire_older_than" || option == "delete_older_than" || option == "data_path")) {
+void DuckLakeUtil::ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table,
+                                             DuckLakeVersion version) {
+	if ((has_schema || has_table) && (option == "delete_older_than" || option == "data_path")) {
 		throw InvalidInputException("The '%s' option can only be set globally, not for a specific schema or table",
 		                            option);
+	}
+	if ((has_schema || has_table) && option == "expire_older_than" && !SupportsTableExpiry(version)) {
+		ThrowUnsupportedByVersion(version, "per-table snapshot expiration");
 	}
 	if (option == "skip_stats_columns" && !has_table) {
 		throw InvalidInputException("The '%s' option can only be set for a specific table - pass table_name", option);

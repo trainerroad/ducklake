@@ -1,0 +1,175 @@
+# name: test/sql/compaction/expire_snapshots_table_version_gate.test
+# description: Per-table snapshot expiration is gated to DuckLake 2.0-dev1, migrates cleanly, and validates invalid parameters
+# group: [compaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+# 1. Version gate on DuckLake 1.1
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl11 (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_11_files',
+    METADATA_CATALOG 'meta11', DUCKLAKE_VERSION '1.1', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl11.t(i INTEGER)
+
+statement ok
+INSERT INTO dl11.t VALUES (1)
+
+statement error
+CALL dl11.set_option('expire_older_than', '1 day', table_name => 't')
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement error
+CALL dl11.set_option('expire_older_than', '1 day', schema => 'main')
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement error
+ALTER TABLE dl11.t SET (expire_older_than = '1 day')
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement error
+CREATE TABLE dl11.t2(i INTEGER) WITH (expire_older_than = '1 day')
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement error
+CALL ducklake_expire_snapshots('dl11', table_name => 't', older_than => now())
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement error
+CALL ducklake_expire_snapshots('dl11', schema => 'main', older_than => now())
+----
+DuckLake 1.1 does not support per-table snapshot expiration
+
+statement ok
+DETACH dl11
+
+# 2. Automatic migration from 1.1 to 2.0-dev1 creates ducklake_table_expiry and enables per-table expiry
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl20 (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_11_files',
+    METADATA_CATALOG 'meta20', AUTOMATIC_MIGRATION TRUE, DATA_INLINING_ROW_LIMIT 0)
+
+query I
+SELECT count(*) FROM meta20.ducklake_table_expiry
+----
+0
+
+statement ok
+CALL dl20.set_option('expire_older_than', '1 day', table_name => 't')
+
+statement ok
+INSERT INTO dl20.t VALUES (2)
+
+statement ok
+CALL ducklake_expire_snapshots('dl20', table_name => 't', older_than => now())
+
+query I
+SELECT count(*) FROM meta20.ducklake_table_expiry
+----
+1
+
+# 3. Missing ducklake_table_expiry on a 2.0-dev1 catalog is detected and repaired by AUTOMATIC_MIGRATION
+statement ok
+DROP TABLE meta20.ducklake_table_expiry
+
+statement ok
+DETACH dl20
+
+statement error
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl20 (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_11_files',
+    METADATA_CATALOG 'meta20')
+----
+lacks the table expiry table
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl20 (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_11_files',
+    METADATA_CATALOG 'meta20', AUTOMATIC_MIGRATION TRUE)
+
+query I
+SELECT count(*) FROM meta20.ducklake_table_expiry
+----
+0
+
+# 4. Parameter validation errors on 2.0-dev1
+statement ok
+CREATE VIEW dl20.v AS SELECT 1 AS i
+
+statement error
+CALL ducklake_expire_snapshots('dl20', table_name => 't', versions => [1])
+----
+cannot specify 'versions' together with 'schema' or 'table_name'
+
+statement error
+CALL ducklake_expire_snapshots('dl20', schema => 'main', versions => [1])
+----
+cannot specify 'versions' together with 'schema' or 'table_name'
+
+statement error
+CALL ducklake_expire_snapshots('dl20', table_name => 'does_not_exist', older_than => now())
+----
+does not exist
+
+statement error
+CALL ducklake_expire_snapshots('dl20', schema => 'no_such_schema', older_than => now())
+----
+does not exist
+
+statement error
+CALL ducklake_expire_snapshots('dl20', schema => 'a..b', older_than => now())
+----
+Schema with name a..b does not exist!
+
+statement error
+CALL ducklake_expire_snapshots('dl20', table_name => 'v', older_than => now())
+----
+is a View, not a table
+
+statement error
+CALL ducklake_expire_snapshots('dl20', table_name => '', older_than => now())
+----
+Table with name "" does not exist
+
+statement error
+CALL ducklake_expire_snapshots('dl20', schema => '', older_than => now())
+----
+Schema with name "" does not exist
+
+statement error
+CALL ducklake_expire_snapshots('dl20', table_name => NULL, older_than => now())
+----
+table_name option must be a non-null string
+
+statement error
+CALL ducklake_expire_snapshots('dl20', schema => NULL, older_than => now())
+----
+schema option must be a non-null string
+
+statement ok
+DETACH dl20
+
+# Read-only attach refuses per-table expiry unless dry_run => true
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl_ro (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_11_files', READ_ONLY)
+
+statement error
+CALL ducklake_expire_snapshots('dl_ro', table_name => 't', older_than => now())
+----
+read-only mode
+
+query I
+SELECT count(*) >= 0 FROM ducklake_expire_snapshots('dl_ro', table_name => 't', older_than => now(), dry_run => true)
+----
+true
+
+statement ok
+DETACH dl_ro

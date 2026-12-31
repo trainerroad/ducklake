@@ -268,18 +268,22 @@ CALL disable_logging()
 statement ok
 CREATE TEMP TABLE inherited AS FROM logged_statements()
 
-# snapshot 1 is a snapshot of main, behind its second listing the creation issues what a creation from main issues
-query III
+# snapshot 1 is a historical snapshot of main; aside from the table expiry guard, behind its second listing the creation issues what a creation from main issues
+query IIII
 SELECT (SELECT list(moving_values_out(query, 'dev', 2, 2, 1) ORDER BY position) FROM without_argument
         WHERE position > (SELECT position FROM without_argument WHERE query LIKE '%FROM %ducklake_branch;%'
             ORDER BY position LIMIT 1))
     = (SELECT list(moving_values_out(query, 'inherit', 5, 1, 4) ORDER BY position) FROM inherited
         WHERE position > (SELECT position FROM inherited WHERE query LIKE '%FROM %ducklake_branch;%'
-            ORDER BY position LIMIT 1 OFFSET 1)),
+            ORDER BY position LIMIT 1 OFFSET 1)
+          AND query NOT LIKE '%ducklake_table_expiry%'),
     (SELECT count(*) FROM inherited WHERE query LIKE '%VALUES (4, %inherit%, 0, 1);%'),
-    (SELECT count(*) FROM inherited WHERE query LIKE '%ORDER BY snapshot_id DESC LIMIT 1;%')
+    (SELECT count(*) FROM inherited WHERE query LIKE '%ORDER BY snapshot_id DESC LIMIT 1;%'),
+    (SELECT count(*) FROM inherited WHERE query LIKE '%ducklake_table_expiry%'
+        AND position > (SELECT position FROM inherited WHERE query LIKE '%FROM %ducklake_branch;%'
+            ORDER BY position LIMIT 1 OFFSET 1))
 ----
-true	1	0
+true	1	0	1
 
 # by hand a row without a name holds snapshot 3, which heir continues from
 statement ok

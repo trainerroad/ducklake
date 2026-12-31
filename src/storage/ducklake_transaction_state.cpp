@@ -591,6 +591,26 @@ void DuckLakeTransactionState::CheckPickedSnapshotsExist(const DuckLakeCommitCon
 	auto existing = ExistingSnapshots(context.conflict_query_executor, targets, stretches);
 	for (auto &commit : picked_commits) {
 		CheckPickedSnapshotRows(commit, existing);
+		set<TableIndex> tables;
+		auto add_tables = [&](const DuckLakePickedCommit &c) {
+			auto parsed = SnapshotChangeInformation::ParseChangesMade(c.changes_made);
+			tables.insert(parsed.inserted_tables.begin(), parsed.inserted_tables.end());
+			tables.insert(parsed.tables_deleted_from.begin(), parsed.tables_deleted_from.end());
+		};
+		add_tables(commit);
+		for (auto &later : commit.range) {
+			add_tables(later);
+		}
+		if (!tables.empty()) {
+			auto res = context.conflict_query_executor(DuckLakeMetadataManager::TablesBlockingMinSnapshotInRangeSql(
+			    tables, commit.chain, commit.snapshot.snapshot_id, commit.Last().snapshot.snapshot_id));
+			res->ThrowIfError("Failed to check table expiries for cherry pick from DuckLake: ");
+			for (auto &row : *res) {
+				if (!row.IsNull(0)) {
+					ThrowPickConflict(commit, "expired table snapshots in the picked range");
+				}
+			}
+		}
 	}
 }
 
@@ -617,7 +637,7 @@ void DuckLakeTransactionState::PrepareBranchChanges(const DuckLakeCommitContext 
 	auto branches = DuckLakeMetadataManager::ReadBranches(*result);
 	auto continuing = ContinuingBranches(branches);
 	CheckBranchConflicts(branches, continuing);
-	CheckBranchForksExist(context);
+	CheckBranchForksExist(context, branches, parent_heads, latest_snapshot);
 	parent_records = ParentRecords(branches, parent_heads);
 	try {
 		branch_merges = ReadBranchMerges(context, branches, latest_snapshot);
@@ -1528,6 +1548,31 @@ void DuckLakeTransactionState::PlanBranchMerge(DuckLakeBranchMerge &merge, const
 			                              name);
 		}
 	}
+	for (const auto &snapshot : merge.snapshots) {
+		if (!SnapshotChangeInformation::ParseChangesMade(snapshot.changes_made).expired_tables.empty()) {
+			throw InvalidInputException("Cannot %s branch \"%s\", it has expired table snapshots on the branch",
+			                            merge.Verb(), name);
+		}
+	}
+	{
+		vector<string> source_branches;
+		for (const auto &seg : source.Segments()) {
+			if (seg.branch_id != target) {
+				source_branches.push_back(to_string(seg.branch_id));
+			}
+		}
+		if (!source_branches.empty()) {
+			auto table_expiries = read(StringUtil::Format("SELECT 1 FROM {METADATA_CATALOG}.ducklake_table_expiry "
+			                                              "WHERE branch_id IN (%s) LIMIT 1;",
+			                                              StringUtil::Join(source_branches, ", ")),
+			                           "the table expiries of the branch");
+			for (auto &row : *table_expiries) {
+				(void)row;
+				throw InvalidInputException("Cannot %s branch \"%s\", it has expired table snapshots on the branch",
+				                            merge.Verb(), name);
+			}
+		}
+	}
 	if (merge.snapshot_offset == 0) {
 		return;
 	}
@@ -1996,7 +2041,30 @@ void DuckLakeTransactionState::ThrowMergeConflict(const DuckLakeBranchMerge &mer
 	}
 }
 
-void DuckLakeTransactionState::CheckBranchForksExist(const DuckLakeCommitContext &context) const {
+static bool CanResolveBranchChain(const vector<DuckLakeBranchInfo> &branches, idx_t branch_id) {
+	idx_t steps = 0;
+	auto current = branch_id;
+	while (steps <= branches.size()) {
+		auto branch = DuckLakeBranchChain::FindBranch(branches, current);
+		if (!branch) {
+			return false;
+		}
+		if (!branch->parent_id.IsValid()) {
+			return true;
+		}
+		if (!branch->parent_branch_snapshot.IsValid()) {
+			return false;
+		}
+		current = branch->parent_id.GetIndex();
+		steps++;
+	}
+	return false;
+}
+
+void DuckLakeTransactionState::CheckBranchForksExist(const DuckLakeCommitContext &context,
+                                                     const vector<DuckLakeBranchInfo> &branches,
+                                                     const map<idx_t, unique_ptr<DuckLakeSnapshot>> &parent_heads,
+                                                     const DuckLakeSnapshot &latest_snapshot) const {
 	if (new_branches.empty()) {
 		return;
 	}
@@ -2007,8 +2075,8 @@ void DuckLakeTransactionState::CheckBranchForksExist(const DuckLakeCommitContext
 	auto existing = ExistingSnapshots(context.conflict_query_executor, forks);
 	for (auto &branch : new_branches) {
 		auto fork = make_pair(branch.parent_id.GetIndex(), branch.parent_branch_snapshot.GetIndex());
+		bool reset = ResetsBranch(branch.name);
 		if (existing.find(fork) == existing.end()) {
-			bool reset = ResetsBranch(branch.name);
 			if (reset) {
 				// the snapshot of a reset also leaves with its branch, the rows of now tell that from an expiry
 				RecheckBranchConflicts(context);
@@ -2016,6 +2084,40 @@ void DuckLakeTransactionState::CheckBranchForksExist(const DuckLakeCommitContext
 			throw TransactionException("Transaction conflict - attempting to %s branch %s %s snapshot %d"
 			                           " - but another transaction has expired the snapshot",
 			                           reset ? "reset" : "create", branch.name, reset ? "to" : "at", fork.second);
+		}
+		optional_idx parent_head_id;
+		if (fork.first == 0) {
+			parent_head_id = latest_snapshot.snapshot_id;
+		} else {
+			auto head_it = parent_heads.find(fork.first);
+			if (head_it != parent_heads.end() && head_it->second) {
+				parent_head_id = head_it->second->snapshot_id;
+			}
+		}
+		if (!parent_head_id.IsValid() || fork.second < parent_head_id.GetIndex()) {
+			string expiry_sql;
+			if (fork.first == 0) {
+				expiry_sql = DuckLakeMetadataManager::BlockingExpiredTableSql(DuckLakeBranchChain::Main(), fork.second);
+			} else if (CanResolveBranchChain(branches, fork.first)) {
+				auto parent_chain = DuckLakeBranchChain::Resolve(branches, fork.first);
+				expiry_sql = DuckLakeMetadataManager::BlockingExpiredTableSql(parent_chain, fork.second);
+			} else {
+				expiry_sql =
+				    StringUtil::Format("SELECT MAX(min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry "
+				                       "WHERE branch_id = %llu AND min_snapshot > %llu;",
+				                       fork.first, fork.second);
+			}
+			auto res = context.conflict_query_executor(expiry_sql);
+			res->ThrowIfError("Failed to check table expiries for branch snapshot in DuckLake: ");
+			for (auto &row : *res) {
+				if (!row.IsNull(0)) {
+					throw TransactionException("Transaction conflict - attempting to %s branch %s %s snapshot %d"
+					                           " - but another transaction has expired table snapshots before snapshot "
+					                           "%llu",
+					                           reset ? "reset" : "create", branch.name, reset ? "to" : "at",
+					                           fork.second, row.GetValue<idx_t>(0));
+				}
+			}
 		}
 	}
 }
@@ -2255,6 +2357,9 @@ string DuckLakeTransactionState::WriteSnapshotChanges(DuckLakeCommitState &commi
 	}
 	for (auto &snapshot_id : changes.expired_snapshots) {
 		changes_made.push_back("expired_snapshot:" + to_string(snapshot_id));
+	}
+	for (auto &table_id : changes.expired_tables) {
+		changes_made.push_back("expired_table:" + to_string(table_id.index));
 	}
 	SnapshotChangeInfo change_info;
 	change_info.changes_made = StringUtil::Join(changes_made, ",");
@@ -5543,14 +5648,18 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 			auto expiry = context.get_expired_snapshots(i, commit_snapshot.snapshot_id - 1);
 			auto &expired_snapshots = expiry.snapshots;
 			// a commit of options alone, or of an expiry with nothing left to expire, writes no snapshot
-			wrote_snapshot = context.write_snapshot &&
-			                 (!expired_snapshots.empty() || !expiry.tags.empty() || !context.only_expires_snapshots);
+			wrote_snapshot =
+			    context.write_snapshot && (!expired_snapshots.empty() || !expiry.tags.empty() ||
+			                               !expiry.table_expiries.empty() || !context.only_expires_snapshots);
 			if (!wrote_snapshot && !context.locks_config_options) {
 				CommitMetadata(*this, context, error_after_commit, commit_sent);
 				break;
 			}
 			for (auto &snapshot : expired_snapshots) {
 				attempt_changes.expired_snapshots.insert(snapshot.id);
+			}
+			for (auto &entry : expiry.table_expiries) {
+				attempt_changes.expired_tables.insert(entry.first);
 			}
 			for (auto &tag : expiry.tags) {
 				attempt_changes.dropped_snapshot_tags.insert(tag.name);
@@ -5606,6 +5715,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 					batch_queries +=
 					    DuckLakeMetadataManager::DeleteSnapshotsSql(expired_snapshots, context.SupportsBranching());
 				}
+				if (!expiry.table_expiries.empty()) {
+					batch_queries += DuckLakeMetadataManager::WriteTableExpiriesSql(expiry.table_expiries);
+				}
 				for (auto &tag : expiry.tags) {
 					batch_queries += DuckLakeMetadataManager::EndSnapshotTagSql(tag, context.commit_chain);
 				}
@@ -5630,8 +5742,8 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 				batch_failed = true;
 				commit_error.Throw("Failed to flush changes into DuckLake: ");
 			}
-			if (!expired_snapshots.empty()) {
-				context.cleanup_expired_snapshots(expired_snapshots);
+			if (!expired_snapshots.empty() || !expiry.table_expiries.empty()) {
+				context.cleanup_expired_snapshots(expiry);
 			}
 			flushed_inlined = !flushed_inlined_tables.empty();
 			context.flush_cache_if_pending();

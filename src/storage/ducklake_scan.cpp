@@ -407,6 +407,12 @@ unique_ptr<FunctionData> DuckLakeScanDeserialize(Deserializer &deserializer, Bou
 	}
 	EntryLookupInfo table_lookup(CatalogType::TABLE_ENTRY, qualified_name, at_clause.get(), QueryErrorContext());
 	auto &table_entry = Catalog::GetEntry(context, table_lookup).Cast<DuckLakeTableEntry>();
+	if (start_snapshot &&
+	    (scan_type == DuckLakeScanType::SCAN_INSERTIONS || scan_type == DuckLakeScanType::SCAN_DELETIONS)) {
+		transaction.VerifyTableChangeRangeNotExpired(table_entry, *start_snapshot, snapshot);
+	} else {
+		transaction.VerifyTableSnapshotNotExpired(table_entry, snapshot, !include_local_changes);
+	}
 
 	function.function_info = DuckLakeFunctionInfo::Create(table_entry, transaction, snapshot);
 	auto &func_info = function.function_info->Cast<DuckLakeFunctionInfo>();

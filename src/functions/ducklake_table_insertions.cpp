@@ -28,7 +28,7 @@ static DuckLakeFunctionInfo &BindChangesScan(ClientContext &context, TableFuncti
 	    DuckLakeBaseMetadataFunction::GetTableEntry(context, catalog, input.inputs[1].GetValue<string>(), lookup,
 	                                                "Data change feed functions only support tables.");
 
-	input.table_function = BoundTableFunction(table.GetScanFunction(context, bind_data, lookup));
+	input.table_function = BoundTableFunction(table.GetScanFunctionById(context, bind_data, lookup, false));
 
 	auto &function_info = input.table_function.function_info->Cast<DuckLakeFunctionInfo>();
 	// a column of the table named like the snapshot id or row id of the changes would hide them
@@ -65,6 +65,7 @@ static unique_ptr<FunctionData> DuckLakeTableChangesBind(ClientContext &context,
 	    BindChangesScan(context, input, return_types, names, catalog, table_name, end_snapshot, scan_type, bind_data);
 	function_info.start_snapshot =
 	    make_uniq<DuckLakeSnapshot>(transaction.GetSnapshot(start_at_clause, SnapshotBound::LOWER_BOUND));
+	transaction.VerifyTableChangeRangeNotExpired(function_info.table, *function_info.start_snapshot, end_snapshot);
 	return bind_data;
 }
 
@@ -109,6 +110,10 @@ static unique_ptr<FunctionData> DuckLakeTableChangesSinceBind(ClientContext &con
 	auto start_snapshot = end_snapshot;
 	start_snapshot.snapshot_id = MinValue(side.after_snapshot, side.last_snapshot) + 1;
 	function_info.start_snapshot = make_uniq<DuckLakeSnapshot>(start_snapshot);
+	if (start_snapshot.snapshot_id <= end_snapshot.snapshot_id) {
+		transaction.VerifyTableChangeRangeNotExpired(function_info.table, *function_info.start_snapshot, end_snapshot,
+		                                             &side.chain);
+	}
 	return bind_data;
 }
 

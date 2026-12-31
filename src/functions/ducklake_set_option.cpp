@@ -90,7 +90,7 @@ static unique_ptr<FunctionData> DuckLakeSetOptionBind(ClientContext &context, Ta
 	value = DuckLakeUtil::ParseConfigOptionValue(context, option, val);
 	auto schema = DuckLakeTableFunctionUtil::GetStringOption(input, "schema");
 	auto table = DuckLakeTableFunctionUtil::GetStringOption(input, "table_name");
-	DuckLakeUtil::ValidateConfigOptionScope(option, !schema.empty(), !table.empty());
+	DuckLakeUtil::ValidateConfigOptionScope(option, !schema.empty(), !table.empty(), catalog.GetDuckLakeVersion());
 
 	optional_ptr<DuckLakeTableEntry> table_entry;
 	optional_ptr<DuckLakeSchemaEntry> schema_entry;

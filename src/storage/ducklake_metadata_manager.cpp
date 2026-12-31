@@ -1032,6 +1032,7 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 		}
 		statements.push_back(GetInlinedVisibilityTableStatement(RowVisibilityTableName("inlined_data")));
 		statements.push_back(GetSnapshotRemapTableStatement());
+		statements.push_back(GetTableExpiryTableStatement());
 	}
 	return "\n" + StringUtil::Join(statements, "\n") + "\n";
 }
@@ -1472,6 +1473,12 @@ string DuckLakeMetadataManager::GetSnapshotRemapTableStatement(bool if_not_exist
 	                          if_not_exists ? "IF NOT EXISTS " : "");
 }
 
+string DuckLakeMetadataManager::GetTableExpiryTableStatement(bool if_not_exists) {
+	return StringUtil::Format("CREATE TABLE %s{METADATA_CATALOG}.ducklake_table_expiry(branch_id BIGINT, "
+	                          "table_id BIGINT, min_snapshot BIGINT, PRIMARY KEY(branch_id, table_id));",
+	                          if_not_exists ? "IF NOT EXISTS " : "");
+}
+
 string DuckLakeMetadataManager::GetColumnIdCounterTableStatement() {
 	return "CREATE TABLE {METADATA_CATALOG}.ducklake_column_id_counter(table_id BIGINT, next_column_id BIGINT);";
 }
@@ -1670,6 +1677,7 @@ vector<DuckLakeMetadataManager::BranchKeyedTable> DuckLakeMetadataManager::Branc
 	}
 	tables.push_back(
 	    {RowVisibilityTableName("inlined_data"), {"branch_id", "row_branch_id"}, {"end_snapshot", "row_snapshot"}});
+	tables.push_back({"ducklake_table_expiry", {"branch_id"}, {}});
 	tables.push_back({"ducklake_schema_versions", {"branch_id"}, {"begin_snapshot"}});
 	tables.push_back({"ducklake_snapshot_remap", {"branch_id"}, {}});
 	tables.push_back({"ducklake_inlined_data_tables", {"branch_id"}, {}});
@@ -3193,6 +3201,9 @@ string DuckLakeMetadataManager::V2_0SnapshotAdditionsSql(const V2_0SnapshotAddit
 		result += "ALTER TABLE {METADATA_CATALOG}.ducklake_files_scheduled_for_deletion ADD COLUMN file_size_bytes "
 		          "BIGINT;\n";
 	}
+	if (add.table_expiry_table) {
+		result += GetTableExpiryTableStatement(true) + "\n";
+	}
 	for (auto &table : add.tables_to_rebuild) {
 		result += SnapshotTableRebuildSql(table);
 	}
@@ -3207,6 +3218,7 @@ DuckLakeMetadataManager::V2_0SnapshotAdditions DuckLakeMetadataManager::ProbeV2_
 	missing.branch_table = !HasMetadataColumn("ducklake_branch", "branch_id");
 	missing.scheduled_deletion_file_size =
 	    !HasMetadataColumn("ducklake_files_scheduled_for_deletion", "file_size_bytes");
+	missing.table_expiry_table = !HasMetadataColumn("ducklake_table_expiry", "min_snapshot");
 	for (auto &name : {string("ducklake_snapshot"), string("ducklake_snapshot_changes")}) {
 		V2_0SnapshotTable table;
 		table.name = name;
@@ -3339,6 +3351,7 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	complete_layout.emplace_back("ducklake_id_counter", "next_catalog_id");
 	complete_layout.emplace_back("ducklake_column_id_counter", "next_column_id");
 	complete_layout.emplace_back("ducklake_snapshot_remap", "branch_id");
+	complete_layout.emplace_back("ducklake_table_expiry", "min_snapshot");
 	if (!Query(ColumnProbeSql(complete_layout))->HasError()) {
 		return string();
 	}
@@ -3382,6 +3395,9 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	}
 	if (!layout.remap.has_table) {
 		return "the record of merged snapshots";
+	}
+	if (layout.additions.table_expiry_table) {
+		return "the table expiry table";
 	}
 	return string();
 }
@@ -11285,8 +11301,9 @@ string DuckLakeMetadataManager::WriteCompactions(const vector<DuckLakeCompactedF
 //! Selects the files that a filter matches or whose range no remaining snapshot lies in, minus the retained ones
 static string UnusedFilesQuery(const string &file_source, const string &file_id_column, const string &filter,
                                const string &retained_filter, const string &visibility_guard,
-                               const string &snapshot_filter, const string &removed_filter = string()) {
-	// only the first remaining snapshot of the branch at or after begin_snapshot matters
+                               const string &snapshot_filter, const string &removed_filter = string(),
+                               bool table_expiry = false, idx_t branch_id = 0) {
+	// only the first remaining snapshot of the branch at or after begin_snapshot (and min_snapshot) matters
 	string range = "(f.end_snapshot IS NOT NULL AND (s.snapshot_id IS NULL OR s.snapshot_id >= f.end_snapshot)" +
 	               retained_filter + ")";
 	string unused = filter + removed_filter + range;
@@ -11298,12 +11315,21 @@ static string UnusedFilesQuery(const string &file_source, const string &file_id_
 	if (!snapshot_filter.empty()) {
 		snapshots = "(SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot WHERE TRUE" + snapshot_filter + ")";
 	}
+	string table_expiry_join;
+	string asof_lhs = "f.begin_snapshot";
+	if (table_expiry) {
+		table_expiry_join =
+		    StringUtil::Format("\nLEFT JOIN {METADATA_CATALOG}.ducklake_table_expiry te ON te.branch_id = %llu "
+		                       "AND te.table_id = f.table_id",
+		                       branch_id);
+		asof_lhs = "GREATEST(f.begin_snapshot, COALESCE(te.min_snapshot, 0))";
+	}
 	return StringUtil::Format(R"(
 SELECT f.%s, f.table_id, f.path, f.path_is_relative, f.file_size_bytes
-FROM %s f
-ASOF LEFT JOIN %s s ON f.begin_snapshot <= s.snapshot_id
+FROM %s f%s
+ASOF LEFT JOIN %s s ON %s <= s.snapshot_id
 WHERE %s;)",
-	                          file_id_column, file_source, snapshots, unused);
+	                          file_id_column, file_source, table_expiry_join, snapshots, asof_lhs, unused);
 }
 
 //! Keeps the rows no branch references through the source, whose alias v carries the branch of the reference
@@ -11588,6 +11614,26 @@ string DuckLakeMetadataManager::DeleteSnapshotsSql(const vector<DuckLakeSnapshot
 	return sql;
 }
 
+string DuckLakeMetadataManager::WriteTableExpiriesSql(const map<TableIndex, idx_t> &table_expiries,
+                                                      const string &branch_id) {
+	if (table_expiries.empty()) {
+		return string();
+	}
+	vector<string> ids;
+	vector<string> values;
+	for (auto &entry : table_expiries) {
+		ids.push_back(to_string(entry.first.index));
+		values.push_back(StringUtil::Format("(%s, %llu, %llu)", branch_id, entry.first.index, entry.second));
+	}
+	string sql = ChunkValuesStatements(ids, [&](const string &id_list) {
+		return StringUtil::Format(
+		    "DELETE FROM {METADATA_CATALOG}.ducklake_table_expiry WHERE branch_id = %s AND table_id IN (%s);\n",
+		    branch_id, id_list);
+	});
+	sql += InsertValuesSql("ducklake_table_expiry (branch_id, table_id, min_snapshot)", values);
+	return sql;
+}
+
 void DuckLakeMetadataManager::DeleteSnapshots(const vector<DuckLakeSnapshotInfo> &snapshots, bool keep_inlined_rows) {
 	auto &catalog = transaction.GetCatalog();
 	auto result =
@@ -11596,21 +11642,264 @@ void DuckLakeMetadataManager::DeleteSnapshots(const vector<DuckLakeSnapshotInfo>
 	CleanupExpiredSnapshots(snapshots, keep_inlined_rows);
 }
 
+void DuckLakeMetadataManager::ApplyTableExpiries(const map<TableIndex, idx_t> &table_expiries, bool keep_inlined_rows) {
+	if (table_expiries.empty()) {
+		return;
+	}
+	auto &catalog = transaction.GetCatalog();
+	auto result = Execute(WriteTableExpiriesSql(table_expiries, to_string(catalog.AttachedBranchId())));
+	result->ThrowIfError("Failed to update table snapshot expiry watermarks in DuckLake: ");
+	vector<DuckLakeSnapshotInfo> no_snapshots;
+	CleanupExpiredSnapshots(no_snapshots, keep_inlined_rows);
+}
+
+map<TableIndex, idx_t> DuckLakeMetadataManager::GetTableExpiries(idx_t branch_id) {
+	map<TableIndex, idx_t> result;
+	if (!transaction.GetCatalog().SupportsTableExpiry()) {
+		return result;
+	}
+	auto query = Query(StringUtil::Format(
+	    "SELECT table_id, min_snapshot FROM {METADATA_CATALOG}.ducklake_table_expiry WHERE branch_id = %llu;",
+	    branch_id));
+	query->ThrowIfError("Failed to query table snapshot expiries from DuckLake: ");
+	for (auto &row : *query) {
+		result[TableIndex(row.GetValue<idx_t>(0))] = row.GetValue<idx_t>(1);
+	}
+	return result;
+}
+
+string DuckLakeMetadataManager::TableExpiryRangePredicate(const DuckLakeBranchChain &chain, idx_t first_snapshot,
+                                                          idx_t last_snapshot, const string &alias) {
+	vector<string> clauses;
+	idx_t seg_start = 0;
+	for (auto &seg : chain.Segments()) {
+		bool overlaps = seg_start <= last_snapshot &&
+		                (!seg.last_snapshot.IsValid() || seg.last_snapshot.GetIndex() >= first_snapshot);
+		if (overlaps) {
+			auto seg_first = MaxValue(first_snapshot, seg_start);
+			clauses.push_back(StringUtil::Format("(%sbranch_id = %llu AND %smin_snapshot > %llu)", alias, seg.branch_id,
+			                                     alias, seg_first));
+		}
+		if (!seg.last_snapshot.IsValid()) {
+			break;
+		}
+		seg_start = seg.last_snapshot.GetIndex() + 1;
+	}
+	if (clauses.empty()) {
+		clauses.push_back(StringUtil::Format("(%sbranch_id = %llu AND %smin_snapshot > %llu)", alias, chain.BranchId(),
+		                                     alias, first_snapshot));
+	}
+	return StringUtil::Join(clauses, " OR ");
+}
+
+string DuckLakeMetadataManager::BlockingExpiredTableSql(const DuckLakeBranchChain &chain, idx_t snapshot_id) {
+	return StringUtil::Format("SELECT MAX(te.min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry te "
+	                          "WHERE (%s) AND EXISTS ("
+	                          "SELECT 1 FROM {METADATA_CATALOG}.ducklake_table t "
+	                          "WHERE t.table_id = te.table_id AND %s);",
+	                          TableExpiryRangePredicate(chain, snapshot_id, snapshot_id, "te."),
+	                          RowVisibility(chain, "t", RowKind("table"), to_string(snapshot_id)));
+}
+
+string DuckLakeMetadataManager::TablesBlockingMinSnapshotInRangeSql(const set<TableIndex> &table_ids,
+                                                                    const DuckLakeBranchChain &chain,
+                                                                    idx_t start_snapshot_id, idx_t end_snapshot_id) {
+	idx_t pre_start = start_snapshot_id > 0 ? start_snapshot_id - 1 : 0;
+	idx_t first_snapshot = MinValue(pre_start, end_snapshot_id);
+	return StringUtil::Format("SELECT MAX(min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry "
+	                          "WHERE table_id IN (%s) AND (%s);",
+	                          GenerateIDList(table_ids),
+	                          TableExpiryRangePredicate(chain, first_snapshot, end_snapshot_id));
+}
+
+optional_idx DuckLakeMetadataManager::GetTableBlockingMinSnapshot(TableIndex table_id, const DuckLakeBranchChain &chain,
+                                                                  idx_t snapshot_id) {
+	if (!transaction.GetCatalog().SupportsTableExpiry()) {
+		return optional_idx();
+	}
+	auto query = Query(StringUtil::Format("SELECT MAX(min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry "
+	                                      "WHERE table_id = %llu AND (%s);",
+	                                      table_id.index, TableExpiryRangePredicate(chain, snapshot_id, snapshot_id)));
+	query->ThrowIfError("Failed to query table expiry watermark from DuckLake: ");
+	for (auto &row : *query) {
+		if (!row.IsNull(0)) {
+			return row.GetValue<idx_t>(0);
+		}
+	}
+	return optional_idx();
+}
+
+optional_idx DuckLakeMetadataManager::GetTableBlockingMinSnapshotInRange(TableIndex table_id,
+                                                                         const DuckLakeBranchChain &chain,
+                                                                         idx_t start_snapshot_id,
+                                                                         idx_t end_snapshot_id) {
+	return GetTablesBlockingMinSnapshotInRange({table_id}, chain, start_snapshot_id, end_snapshot_id);
+}
+
+optional_idx DuckLakeMetadataManager::GetTablesBlockingMinSnapshotInRange(const set<TableIndex> &table_ids,
+                                                                          const DuckLakeBranchChain &chain,
+                                                                          idx_t start_snapshot_id,
+                                                                          idx_t end_snapshot_id) {
+	if (table_ids.empty() || !transaction.GetCatalog().SupportsTableExpiry()) {
+		return optional_idx();
+	}
+	auto query = Query(TablesBlockingMinSnapshotInRangeSql(table_ids, chain, start_snapshot_id, end_snapshot_id));
+	query->ThrowIfError("Failed to query table expiry watermarks from DuckLake: ");
+	for (auto &row : *query) {
+		if (!row.IsNull(0)) {
+			return row.GetValue<idx_t>(0);
+		}
+	}
+	return optional_idx();
+}
+
+optional_idx DuckLakeMetadataManager::GetBlockingExpiredTableMinSnapshot(const DuckLakeBranchChain &chain,
+                                                                         idx_t snapshot_id) {
+	if (!transaction.GetCatalog().SupportsTableExpiry()) {
+		return optional_idx();
+	}
+	auto query = Query(BlockingExpiredTableSql(chain, snapshot_id));
+	query->ThrowIfError("Failed to check table expiry watermarks for branch snapshot in DuckLake: ");
+	for (auto &row : *query) {
+		if (!row.IsNull(0)) {
+			return row.GetValue<idx_t>(0);
+		}
+	}
+	return optional_idx();
+}
+
+map<TableIndex, set<idx_t>> DuckLakeMetadataManager::GetTablesVisibleAtSnapshots(const set<TableIndex> &table_ids,
+                                                                                 const set<idx_t> &snapshots) {
+	map<TableIndex, set<idx_t>> result;
+	if (table_ids.empty() || snapshots.empty() || !transaction.GetCatalog().SupportsTableExpiry()) {
+		return result;
+	}
+	vector<string> snap_values;
+	for (auto snap_id : snapshots) {
+		snap_values.push_back(StringUtil::Format("(%llu)", snap_id));
+	}
+	auto &chain = transaction.GetCatalog().AttachedChain();
+	auto query = Query(StringUtil::Format(R"(
+WITH protected(snapshot_id) AS (VALUES %s)
+SELECT DISTINCT t.table_id, p.snapshot_id
+FROM {METADATA_CATALOG}.ducklake_table t
+JOIN protected p ON %s
+WHERE t.table_id IN (%s);)",
+	                                      StringUtil::Join(snap_values, ", "),
+	                                      RowVisibility(chain, "t", RowKind("table"), "p.snapshot_id"),
+	                                      GenerateIDList(table_ids)));
+	query->ThrowIfError("Failed to query table visibility at protected snapshots in DuckLake: ");
+	for (auto &row : *query) {
+		result[TableIndex(row.GetValue<idx_t>(0))].insert(row.GetValue<idx_t>(1));
+	}
+	return result;
+}
+
+map<TableIndex, idx_t> DuckLakeMetadataManager::GetTableFirstSnapshots(const set<TableIndex> &table_ids) {
+	map<TableIndex, idx_t> result;
+	if (table_ids.empty() || !transaction.GetCatalog().SupportsTableExpiry()) {
+		return result;
+	}
+	auto &chain = transaction.GetCatalog().AttachedChain();
+	auto query =
+	    Query(StringUtil::Format("SELECT t.table_id, MIN(t.begin_snapshot) FROM {METADATA_CATALOG}.ducklake_table t "
+	                             "WHERE t.table_id IN (%s) AND %s GROUP BY t.table_id;",
+	                             GenerateIDList(table_ids), ChainConjunct(chain, "t", "begin_snapshot")));
+	query->ThrowIfError("Failed to query table creation snapshots from DuckLake: ");
+	for (auto &row : *query) {
+		result[TableIndex(row.GetValue<idx_t>(0))] = row.GetValue<idx_t>(1);
+	}
+	return result;
+}
+
+vector<DuckLakeMetadataManager::ExpiryTableRecord> DuckLakeMetadataManager::LoadTablesForExpiry() {
+	vector<ExpiryTableRecord> result;
+	auto &catalog = transaction.GetCatalog();
+	auto &chain = catalog.AttachedChain();
+	auto query = Query(StringUtil::Format(R"(
+SELECT t.table_id, t.schema_id, t.table_name, %s
+FROM {METADATA_CATALOG}.ducklake_table t
+WHERE %s
+ORDER BY t.table_id ASC, t.begin_snapshot DESC;)",
+	                                      RowVisibility(chain, "t", RowKind("table"), ""),
+	                                      ChainConjunct(chain, "t", "begin_snapshot")));
+	query->ThrowIfError("Failed to list tables for snapshot expiration in DuckLake: ");
+	unordered_set<idx_t> seen;
+	for (auto &row : *query) {
+		auto table_id = row.GetValue<idx_t>(0);
+		if (!seen.insert(table_id).second) {
+			continue;
+		}
+		ExpiryTableRecord record;
+		record.table_id = TableIndex(table_id);
+		record.schema_id = SchemaIndex(row.GetValue<idx_t>(1));
+		record.table_name = row.GetValue<Identifier>(2);
+		record.is_live = row.GetValue<bool>(3);
+		result.push_back(std::move(record));
+	}
+	return result;
+}
+
+map<SchemaIndex, string> DuckLakeMetadataManager::LoadSchemaKeysForExpiry() {
+	auto &chain = transaction.GetCatalog().AttachedChain();
+	auto query = Query(StringUtil::Format(
+	    "SELECT s.schema_id, s.schema_name, s.parent_schema_id FROM {METADATA_CATALOG}.ducklake_schema s "
+	    "WHERE %s;",
+	    ChainConjunct(chain, "s", "begin_snapshot")));
+	query->ThrowIfError("Failed to read schema paths for snapshot expiration from DuckLake: ");
+	return ReadSchemaKeys(*query);
+}
+
+vector<idx_t> DuckLakeMetadataManager::GetSchemaVersionsBefore(idx_t max_snapshot_id) {
+	vector<idx_t> result;
+	auto query =
+	    Query(StringUtil::Format("SELECT DISTINCT snap.schema_version FROM {METADATA_CATALOG}.ducklake_snapshot snap "
+	                             "WHERE snap.snapshot_id < %llu%s;",
+	                             max_snapshot_id, BranchLineageFilter("snap")));
+	query->ThrowIfError("Failed to query schema versions for expired tables in DuckLake: ");
+	for (auto &row : *query) {
+		result.push_back(row.GetValue<idx_t>(0));
+	}
+	return result;
+}
+
+static string TableExpiryTableIdExpr(const DuckLakeMetadataManager::RowVisibilityKind &kind, const string &alias) {
+	if (!kind.key_columns.empty() && kind.key_columns[0] == "table_id") {
+		return KeyValue(kind, 0, alias);
+	}
+	if (kind.kind == "tag") {
+		return alias + ".object_id";
+	}
+	return string();
+}
+
 //! The version rows of the branch ended on it with no snapshot of the branch left between birth and end
 static string UnreachableRowFilter(const DuckLakeMetadataManager::RowVisibilityKind &kind, const string &alias,
                                    const string &snapshot_filter, idx_t branch_id) {
+	auto table_id_expr = TableExpiryTableIdExpr(kind, alias);
+	string table_expiry_filter;
+	if (!table_id_expr.empty()) {
+		table_expiry_filter = StringUtil::Format(R"(
+          AND NOT EXISTS (
+            SELECT 1
+            FROM {METADATA_CATALOG}.ducklake_table_expiry te
+            WHERE te.branch_id = %llu AND te.table_id = %s AND snap.snapshot_id < te.min_snapshot
+          ))",
+		                                         branch_id, table_id_expr);
+	}
 	return StringUtil::Format(R"(%s.%s = %llu AND EXISTS (
     SELECT 1
     FROM {METADATA_CATALOG}.ducklake_%s_visibility e
     WHERE e.branch_id = %llu AND %s AND e.row_branch_id = %llu AND e.row_snapshot = %s.%s
       AND NOT EXISTS (
         SELECT 1
-        FROM {METADATA_CATALOG}.ducklake_snapshot
-        WHERE snapshot_id >= %s.%s AND snapshot_id < e.end_snapshot%s
+        FROM {METADATA_CATALOG}.ducklake_snapshot snap
+        WHERE snap.snapshot_id >= %s.%s AND snap.snapshot_id < e.end_snapshot%s%s
       )
 ))",
 	                          alias, kind.branch_column, branch_id, kind.kind, branch_id, KeyMatches(kind, "e", alias),
-	                          branch_id, alias, kind.begin_column, alias, kind.begin_column, snapshot_filter);
+	                          branch_id, alias, kind.begin_column, alias, kind.begin_column, snapshot_filter,
+	                          table_expiry_filter);
 }
 
 string DuckLakeMetadataManager::DeleteOrphanRowEndsSql(const RowVisibilityKind &kind) {
@@ -11748,10 +12037,15 @@ SELECT DISTINCT e.table_id
 FROM {METADATA_CATALOG}.ducklake_inlined_data_visibility AS e
 WHERE e.branch_id = %llu AND e.row_branch_id = %llu AND NOT EXISTS (
     SELECT 1
-    FROM {METADATA_CATALOG}.ducklake_snapshot
-    WHERE snapshot_id >= e.row_snapshot AND snapshot_id < e.end_snapshot%s
+    FROM {METADATA_CATALOG}.ducklake_snapshot snap
+    WHERE snap.snapshot_id >= e.row_snapshot AND snap.snapshot_id < e.end_snapshot%s
+      AND NOT EXISTS (
+        SELECT 1
+        FROM {METADATA_CATALOG}.ducklake_table_expiry te
+        WHERE te.branch_id = %llu AND te.table_id = e.table_id AND snap.snapshot_id < te.min_snapshot
+      )
 );)",
-		                                      branch_id, branch_id, snapshot_filter));
+		                                      branch_id, branch_id, snapshot_filter, branch_id));
 		ended->ThrowIfError("Failed to list the tables with unreachable inlined ends for cleanup in DuckLake: ");
 		set<idx_t> ended_tables;
 		for (auto &row : *ended) {
@@ -11814,14 +12108,26 @@ JOIN {METADATA_CATALOG}.ducklake_snapshot snap ON snap.snapshot_id = changes.sna
 WHERE changes.changes_made LIKE '%rewrite_delete:%')" +
 	                    BranchLineageFilter("changes") + BranchLineageFilter("snap") + ";");
 	result->ThrowIfError("Failed to get rewrite snapshots from DuckLake: ");
+	auto table_expiries = GetTableExpiries(transaction.GetCatalog().AttachedBranchId());
 	string filter;
 	for (auto &row : *result) {
 		auto changes = SnapshotChangeInformation::ParseChangesMade(row.GetValue<string>(1));
 		if (changes.tables_rewrite_delete.empty()) {
 			continue;
 		}
-		filter += StringUtil::Format("\nAND NOT (f.end_snapshot = %d AND f.table_id IN (%s))", row.GetValue<idx_t>(0),
-		                             GenerateIDList(changes.tables_rewrite_delete));
+		auto snap_id = row.GetValue<idx_t>(0);
+		set<TableIndex> retained_tables;
+		for (auto &table_id : changes.tables_rewrite_delete) {
+			auto entry = table_expiries.find(table_id);
+			if (entry == table_expiries.end() || entry->second <= snap_id) {
+				retained_tables.insert(table_id);
+			}
+		}
+		if (retained_tables.empty()) {
+			continue;
+		}
+		filter += StringUtil::Format("\nAND NOT (f.end_snapshot = %llu AND f.table_id IN (%s))", snap_id,
+		                             GenerateIDList(retained_tables));
 	}
 	return filter;
 }
@@ -11913,8 +12219,10 @@ AND NOT EXISTS (
 	auto rewritten_files_filter = RewrittenFilesFilter();
 
 	auto file_events = WritesFileVisibilityEvents();
+	bool table_expiry = transaction.GetCatalog().SupportsTableExpiry();
 	result = Query(UnusedFilesQuery(DataFiles(), "data_file_id", table_id_filter, rewritten_files_filter,
-	                                FileVisibilityGuard("ducklake_file_visibility", "data_file_id"), snapshot_filter));
+	                                FileVisibilityGuard("ducklake_file_visibility", "data_file_id"), snapshot_filter,
+	                                string(), table_expiry, branch_id));
 	vector<TableIndex> data_file_tables;
 	auto cleanup_files = read_cleanup_files(*result, data_file_tables);
 	expired_file_tables.insert(data_file_tables.begin(), data_file_tables.end());
@@ -11945,7 +12253,7 @@ WHERE data_file_id IN (%s);
 
 	result = Query(UnusedFilesQuery(DeleteFiles(), "delete_file_id", table_id_filter, rewritten_files_filter,
 	                                FileVisibilityGuard("ducklake_delete_file_visibility", "delete_file_id"),
-	                                snapshot_filter, file_id_filter));
+	                                snapshot_filter, file_id_filter, table_expiry, branch_id));
 	vector<TableIndex> delete_file_tables;
 	auto cleanup_deletes = read_cleanup_files(*result, delete_file_tables);
 	if (!cleanup_deletes.empty()) {
@@ -12116,6 +12424,20 @@ WHERE NOT EXISTS (
     WHERE m.mapping_id = tbl.mapping_id
 );)");
 		result->ThrowIfError("Failed to delete from ducklake_name_mapping in DuckLake: ");
+	}
+
+	if (table_expiry && !deleted_table_ids.empty()) {
+		auto expiry_result = Execute(StringUtil::Format(
+		    "DELETE FROM {METADATA_CATALOG}.ducklake_table_expiry WHERE table_id IN (%s);", deleted_table_ids));
+		expiry_result->ThrowIfError("Failed to delete from ducklake_table_expiry in DuckLake: ");
+	}
+	if (table_expiry && !snapshots.empty()) {
+		auto prune_result = Execute(StringUtil::Format(R"(
+DELETE FROM {METADATA_CATALOG}.ducklake_table_expiry
+WHERE branch_id = %llu
+  AND min_snapshot <= (SELECT MIN(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE branch_id = %llu);)",
+		                                               branch_id, branch_id));
+		prune_result->ThrowIfError("Failed to prune redundant table expiry rows in DuckLake: ");
 	}
 
 	unordered_set<idx_t> expired_next_file_ids;

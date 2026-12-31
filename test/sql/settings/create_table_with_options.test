@@ -193,7 +193,7 @@ CREATE TABLE ducklake.bad(i INTEGER) WITH (parquet_compression = 'nope')
 Unsupported codec
 
 statement error
-CREATE TABLE ducklake.bad(i INTEGER) WITH (expire_older_than = '1 day')
+CREATE TABLE ducklake.bad(i INTEGER) WITH (delete_older_than = '1 day')
 ----
 can only be set globally
 
