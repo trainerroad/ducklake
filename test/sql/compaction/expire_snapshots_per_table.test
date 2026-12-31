@@ -157,8 +157,8 @@ CALL ducklake_cleanup_old_files('dl', cleanup_all => true)
 
 # fast physical directory now has only 1 file; slow keeps all 3 (2 data + 1 delete)
 query II
-SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/fast/*.parquet')),
-       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/slow/*.parquet'))
+SELECT (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/fast/*')),
+       (SELECT count(*) FROM GLOB('{DATA_PATH}/{BASE_TEST_NAME}_files/main/slow/*'))
 ----
 1	3
 

@@ -3772,9 +3772,9 @@ vector<DuckLakeSnapshotInfo> DuckLakeTransaction::ExpireSnapshotsNow(const DuckL
 		}
 		if (!expired.empty() && !new_table_expiries.empty()) {
 			auto branch_str = to_string(ducklake_catalog.AttachedBranchId());
-			auto sql = DuckLakeMetadataManager::DeleteSnapshotsSql(expired, ducklake_catalog.SupportsBranching(),
-			                                                       branch_str) +
-			           DuckLakeMetadataManager::WriteTableExpiriesSql(new_table_expiries, branch_str);
+			auto sql =
+			    DuckLakeMetadataManager::DeleteSnapshotsSql(expired, ducklake_catalog.SupportsBranching(), branch_str) +
+			    DuckLakeMetadataManager::WriteTableExpiriesSql(new_table_expiries, branch_str);
 			auto res = metadata_manager.Execute(sql);
 			res->ThrowIfError("Failed to expire snapshots in DuckLake: ");
 			metadata_manager.CleanupExpiredSnapshots(expired, !metadata_manager.CommitsEachStatement());

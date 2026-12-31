@@ -2102,10 +2102,10 @@ void DuckLakeTransactionState::CheckBranchForksExist(const DuckLakeCommitContext
 				auto parent_chain = DuckLakeBranchChain::Resolve(branches, fork.first);
 				expiry_sql = DuckLakeMetadataManager::BlockingExpiredTableSql(parent_chain, fork.second);
 			} else {
-				expiry_sql = StringUtil::Format(
-				    "SELECT MAX(min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry "
-				    "WHERE branch_id = %llu AND min_snapshot > %llu;",
-				    fork.first, fork.second);
+				expiry_sql =
+				    StringUtil::Format("SELECT MAX(min_snapshot) FROM {METADATA_CATALOG}.ducklake_table_expiry "
+				                       "WHERE branch_id = %llu AND min_snapshot > %llu;",
+				                       fork.first, fork.second);
 			}
 			auto res = context.conflict_query_executor(expiry_sql);
 			res->ThrowIfError("Failed to check table expiries for branch snapshot in DuckLake: ");
@@ -5648,9 +5648,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 			auto expiry = context.get_expired_snapshots(i, commit_snapshot.snapshot_id - 1);
 			auto &expired_snapshots = expiry.snapshots;
 			// a commit of options alone, or of an expiry with nothing left to expire, writes no snapshot
-			wrote_snapshot = context.write_snapshot &&
-			                 (!expired_snapshots.empty() || !expiry.tags.empty() || !expiry.table_expiries.empty() ||
-			                  !context.only_expires_snapshots);
+			wrote_snapshot =
+			    context.write_snapshot && (!expired_snapshots.empty() || !expiry.tags.empty() ||
+			                               !expiry.table_expiries.empty() || !context.only_expires_snapshots);
 			if (!wrote_snapshot && !context.locks_config_options) {
 				CommitMetadata(*this, context, error_after_commit, commit_sent);
 				break;
